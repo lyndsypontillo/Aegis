@@ -1,2 +1,15 @@
 [workspace]
 resolver = "3"
+members = [
+    "crates/netd",
+    "crates/orchestrator",
+    "crates/shim",
+]
+
+[workspace.package]
+edition = "2024"
+license = "Proprietary"
+repository = "https://example.invalid/aegis"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

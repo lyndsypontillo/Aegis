@@ -1,0 +1,26 @@
+.appdata/
+.codex
+.stage-work/
+.venv
+models/
+stage/kernels/*
+stage/rootfs/*
+!stage/kernels/.gitkeep
+!stage/rootfs/.gitkeep
+target/
+
+apps/web/dist/
+apps/web/node_modules/
+
+*.log
+
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml

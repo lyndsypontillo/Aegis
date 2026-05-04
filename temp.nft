@@ -1,0 +1,206 @@
+table inet nixos-fw {
+	set temp-ports {
+		type inet_proto . inet_service
+		flags interval
+		comment "Temporarily opened ports"
+	}
+
+	chain rpfilter {
+		type filter hook prerouting priority mangle + 10; policy drop;
+		meta nfproto ipv4 udp sport . udp dport { 68 . 67, 67 . 68 } accept comment "DHCPv4 client/server"
+		fib saddr . mark . iif check exists accept
+		jump rpfilter-allow
+	}
+
+	chain rpfilter-allow {
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname { "lo", "virbr0", "tailscale0" } accept comment "trusted interfaces"
+		icmpv6 type echo-reply accept
+		ct state vmap { invalid : drop, established : accept, related : accept, new : jump input-allow, untracked : jump input-allow }
+	}
+
+	chain input-allow {
+		tcp dport { 27015, 27036, 27037, 27040 } accept
+		udp dport { 10400-10401, 27015, 27031-27036, 41641 } accept
+		meta l4proto . th dport @temp-ports accept
+		icmp type echo-request accept comment "allow ping"
+		icmpv6 type != { nd-redirect, 139 } accept comment "Accept all ICMPv6 messages except redirects and node information queries (type 139).  See RFC 4890, section 4.4."
+		ip6 daddr fe80::/64 udp dport 546 accept comment "DHCPv6 client"
+	}
+}
+table ip filter {
+	chain DOCKER {
+		iifname != "docker0" oifname "docker0" counter packets 0 bytes 0 drop
+	}
+
+	chain DOCKER-FORWARD {
+		counter packets 1117426 bytes 4426507228 jump DOCKER-CT
+		counter packets 401136 bytes 27862887 jump DOCKER-INTERNAL
+		counter packets 401136 bytes 27862887 jump DOCKER-BRIDGE
+		iifname "docker0" counter packets 400922 bytes 27827586 accept
+	}
+
+	chain DOCKER-BRIDGE {
+		oifname "docker0" counter packets 0 bytes 0 jump DOCKER
+	}
+
+	chain DOCKER-CT {
+		oifname "docker0" ct state related,established counter packets 716290 bytes 4398644341 accept
+	}
+
+	chain DOCKER-INTERNAL {
+	}
+
+	chain FORWARD {
+		type filter hook forward priority filter; policy accept;
+		counter packets 1117468 bytes 4426510899 jump ts-forward
+		counter packets 1117426 bytes 4426507228 jump DOCKER-USER
+		counter packets 1117426 bytes 4426507228 jump DOCKER-FORWARD
+	}
+
+	chain DOCKER-USER {
+	}
+
+	chain INPUT {
+		type filter hook input priority filter; policy accept;
+		counter packets 11913348 bytes 162934010299 jump ts-input
+	}
+
+	chain ts-forward {
+		iifname "tailscale0*" counter packets 21 bytes 2112 meta mark set meta mark & 0xffff04ff | 0x00000400
+		meta mark & 0x0000ff00 == 0x00000400 counter packets 21 bytes 2112 accept
+		oifname "tailscale0*" ip saddr 100.64.0.0/10 counter packets 0 bytes 0 drop
+		oifname "tailscale0*" counter packets 21 bytes 1559 accept
+	}
+
+	chain ts-input {
+		iifname "lo*" ip saddr 100.114.224.17 counter packets 0 bytes 0 accept
+		iifname != "tailscale0*" ip saddr 100.115.92.0/23 counter packets 0 bytes 0 return
+		iifname != "tailscale0*" ip saddr 100.64.0.0/10 counter packets 0 bytes 0 drop
+		iifname "tailscale0*" counter packets 35871 bytes 6270394 accept
+		udp dport 35879 counter packets 11989 bytes 1000954 accept
+	}
+}
+table ip nat {
+	chain DOCKER {
+	}
+
+	chain PREROUTING {
+		type nat hook prerouting priority dstnat; policy accept;
+		fib daddr type local counter packets 13614 bytes 4399077 jump DOCKER
+	}
+
+	chain OUTPUT {
+		type nat hook output priority dstnat; policy accept;
+		ip daddr != 127.0.0.0/8 fib daddr type local counter packets 153 bytes 11016 jump DOCKER
+	}
+
+	chain POSTROUTING {
+		type nat hook postrouting priority srcnat; policy accept;
+		counter packets 77903 bytes 7988541 jump ts-postrouting
+		ip saddr 172.17.0.0/16 oifname != "docker0" counter packets 42 bytes 2819 masquerade
+	}
+
+	chain ts-postrouting {
+		meta mark & 0x0000ff00 == 0x00000400 counter packets 0 bytes 0 masquerade
+	}
+}
+table ip6 filter {
+	chain DOCKER {
+	}
+
+	chain DOCKER-FORWARD {
+		counter packets 0 bytes 0 jump DOCKER-CT
+		counter packets 0 bytes 0 jump DOCKER-INTERNAL
+		counter packets 0 bytes 0 jump DOCKER-BRIDGE
+	}
+
+	chain DOCKER-BRIDGE {
+	}
+
+	chain DOCKER-CT {
+	}
+
+	chain DOCKER-INTERNAL {
+	}
+
+	chain FORWARD {
+		type filter hook forward priority filter; policy accept;
+		counter packets 0 bytes 0 jump ts-forward
+		counter packets 0 bytes 0 jump DOCKER-USER
+		counter packets 0 bytes 0 jump DOCKER-FORWARD
+	}
+
+	chain DOCKER-USER {
+	}
+
+	chain INPUT {
+		type filter hook input priority filter; policy accept;
+		counter packets 1567681 bytes 13529066251 jump ts-input
+	}
+
+	chain ts-forward {
+		iifname "tailscale0*" counter packets 0 bytes 0 meta mark set meta mark & 0xffff04ff | 0x00000400
+		meta mark & 0x0000ff00 == 0x00000400 counter packets 0 bytes 0 accept
+		oifname "tailscale0*" counter packets 0 bytes 0 accept
+	}
+
+	chain ts-input {
+		iifname "lo*" ip6 saddr fd7a:115c:a1e0::1f3b:e011 counter packets 0 bytes 0 accept
+		iifname "tailscale0*" counter packets 0 bytes 0 accept
+		udp dport 51231 counter packets 7987 bytes 734804 accept
+	}
+}
+table ip6 nat {
+	chain DOCKER {
+	}
+
+	chain PREROUTING {
+		type nat hook prerouting priority dstnat; policy accept;
+		fib daddr type local counter packets 0 bytes 0 jump DOCKER
+	}
+
+	chain OUTPUT {
+		type nat hook output priority dstnat; policy accept;
+		ip6 daddr != ::1 fib daddr type local counter packets 0 bytes 0 jump DOCKER
+	}
+
+	chain POSTROUTING {
+		type nat hook postrouting priority srcnat; policy accept;
+		counter packets 48583 bytes 13728791 jump ts-postrouting
+	}
+
+	chain ts-postrouting {
+		meta mark & 0x0000ff00 == 0x00000400 counter packets 0 bytes 0 masquerade
+	}
+}
+table ip mangle {
+	chain PREROUTING {
+		type filter hook prerouting priority mangle; policy accept;
+		ct state established,related meta mark set ct mark & 0x0000ff00
+	}
+
+	chain OUTPUT {
+		type filter hook output priority mangle; policy accept;
+		ct state new meta mark & 0x0000ff00 != 0x00000000 ct mark set meta mark & 0x0000ff00
+	}
+}
+table ip6 mangle {
+	chain PREROUTING {
+		type filter hook prerouting priority mangle; policy accept;
+		ct state established,related meta mark set ct mark & 0x0000ff00
+	}
+
+	chain OUTPUT {
+		type filter hook output priority mangle; policy accept;
+		ct state new meta mark & 0x0000ff00 != 0x00000000 ct mark set meta mark & 0x0000ff00
+	}
+}
+table ip raw {
+	chain PREROUTING {
+		type filter hook prerouting priority raw; policy accept;
+	}
+}

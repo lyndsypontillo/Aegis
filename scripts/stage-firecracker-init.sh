@@ -41,6 +41,20 @@ if [ ! -c /dev/net/tun ]; then
 else
   log "/dev/net/tun already exists"
 fi
+if grep -q '^ *200 tun$' /proc/misc 2>/dev/null; then
+  log "kernel reports TUN misc device support"
+else
+  log "warn: kernel does not list TUN support in /proc/misc"
+fi
+if command -v ip >/dev/null 2>&1; then
+  ip link delete agtun0 >/dev/null 2>&1 || true
+  if ip tuntap add dev agtun0 mode tun >>"${INIT_LOG}" 2>&1; then
+    log "ok: guest TUN creation check"
+    ip link delete agtun0 >/dev/null 2>&1 || true
+  else
+    log "warn: guest TUN creation check failed"
+  fi
+fi
 
 run_step "remount root rw" mount -o remount,rw / 2>/dev/null || true
 

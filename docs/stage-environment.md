@@ -22,7 +22,7 @@ You need:
 
 Before the Orchestrator can start real stages, provide:
 
-- A Linux kernel image usable by Firecracker.
+- A Linux kernel image usable by Firecracker, with `CONFIG_TUN=y` built in. A `/dev/net/tun` node is not enough; OpenVPN will fail with `open: No such device` if the kernel lacks the TUN driver.
 - A Kali-based root filesystem image.
 - A known rootfs login/init path for launching the Aegis Shim.
 - OpenVPN installed inside the Kali root filesystem.
@@ -99,6 +99,28 @@ and installs the Shim at:
 
 This operation requires mount privileges. Run it from an interactive shell where `sudo` can prompt, or configure a narrow passwordless sudo rule for the rootfs mount/install/umount commands.
 
+## Checking The Stage Kernel
+
+OpenVPN runs inside the Stage and requires a guest kernel with built-in TUN/TAP support. Check the configured kernel with:
+
+```bash
+aegis-kernel-check
+```
+
+If this fails, provide a Firecracker-compatible x86_64 `vmlinux` built with `CONFIG_TUN=y`, then install it with:
+
+```bash
+KERNEL_PATH=/path/to/vmlinux scripts/prepare-firecracker-assets.sh
+```
+
+Or build one from upstream Linux sources inside the devenv:
+
+```bash
+aegis-kernel-build
+```
+
+This writes `stage/kernels/vmlinux` and runs the same TUN validation. It downloads Linux sources on first run and can take several minutes.
+
 ## What I Need Next
 
 To run real Stage boot/teardown reliably, provide or approve creation of:
@@ -148,4 +170,4 @@ AEGIS_STAGE_ROOTFS=stage/rootfs/kali-aegis.ext4
 AEGIS_MAX_STAGE_SLOTS=1024
 ```
 
-`aegis-netd` installs a per-stage nftables chain. If the OpenVPN profile has an IP-address `remote` line, netd allows only that VPN endpoint for forwarded guest traffic and drops other guest forwarding traffic. Hostname `remote` entries are currently a known MVP gap because enforcement needs DNS resolution and allowlist refresh.
+`aegis-netd` enables host IPv4 forwarding, installs per-stage NAT, and installs a per-stage nftables forward chain. On NixOS hosts with `inet nixos-fw rpfilter-allow`, netd also adds a scoped per-stage TAP allowance so reverse-path filtering does not drop Stage bootstrap traffic before the forward chain. The Orchestrator resolves hostname OpenVPN `remote` entries on the host and sends the Stage a profile with the resolved IP, allowing netd to permit only the VPN endpoint and drop other forwarded guest traffic during tunnel bootstrap.

@@ -51,9 +51,13 @@ in
   };
 
   packages = with pkgs; [
+    bc
+    bison
     curl
     cargo-watch
+    elfutils
     firecracker
+    flex
     git
     libcap
     iproute2
@@ -63,6 +67,7 @@ in
     nodejs_24
     openvpn
     openssl
+    perl
     pkg-config
     postgresql_16
     qemu
@@ -74,6 +79,7 @@ in
     socat
     sqlx-cli
     uv
+    xz
   ];
 
 
@@ -185,6 +191,17 @@ in
       echo
       echo "OpenVPN:"
       openvpn --version | head -n 1 || true
+      echo
+      echo "Stage kernel:"
+      scripts/check-stage-kernel.sh || true
+    '';
+
+    aegis-kernel-check.exec = ''
+      scripts/check-stage-kernel.sh "$@"
+    '';
+
+    aegis-kernel-build.exec = ''
+      scripts/build-stage-kernel.sh "$@"
     '';
 
     aegis-llm-deps.exec = ''

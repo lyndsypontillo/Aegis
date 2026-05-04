@@ -42,3 +42,7 @@ OpenVPN runs inside the Kali Stage. The Orchestrator stores tunnel metadata and 
 - Reporting tunnel status and route health.
 - Enforcing that assessment traffic exits only through the tunnel.
 - Cleaning up tunnel material when the session ends.
+
+The Orchestrator resolves the OpenVPN `remote` host before Stage bootstrap and `aegis-netd` allows forwarded Stage traffic only to that resolved VPN endpoint. General assessment traffic is expected to travel inside the OpenVPN tunnel.
+
+Uploaded OpenVPN profiles are normalized before delivery to the Stage: client-side script hooks such as `up`, `down`, and `script-security` are stripped so a tunnel profile cannot execute arbitrary guest scripts and common desktop DNS helper hooks do not break minimal Stage images.

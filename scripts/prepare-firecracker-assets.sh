@@ -107,6 +107,7 @@ fi
 
 chmod 0644 "${STAGE_DIR}/kernels/vmlinux"
 file "${STAGE_DIR}/kernels/vmlinux"
+scripts/check-stage-kernel.sh "${STAGE_DIR}/kernels/vmlinux"
 
 echo "[2/4] Building Kali rootfs contents with Docker..."
 

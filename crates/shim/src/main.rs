@@ -23,6 +23,7 @@ struct ShimState {
     stage_id: Uuid,
     shell_enabled: bool,
     openvpn_enabled: bool,
+    openvpn_connect_timeout: Duration,
     tunnel_dir: PathBuf,
     openvpn_pid_path: PathBuf,
     openvpn_log_path: PathBuf,
@@ -54,6 +55,7 @@ struct HealthResponse {
     status: &'static str,
     vpn_status: TunnelStatus,
     vpn_profile: Option<String>,
+    vpn_last_error: Option<String>,
     started_at: DateTime<Utc>,
 }
 
@@ -114,6 +116,12 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(Uuid::new_v4),
         shell_enabled: env::var("AEGIS_ENABLE_SHELL").is_ok_and(|value| value == "1"),
         openvpn_enabled: env::var("AEGIS_ENABLE_OPENVPN").is_ok_and(|value| value == "1"),
+        openvpn_connect_timeout: Duration::from_secs(
+            env::var("AEGIS_OPENVPN_CONNECT_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(45),
+        ),
         tunnel_dir: env::var("AEGIS_TUNNEL_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(".appdata/shim/tunnels")),
@@ -162,6 +170,7 @@ async fn health(State(state): State<ShimState>) -> Json<HealthResponse> {
         status: "ok",
         vpn_status: tunnel.status.clone(),
         vpn_profile: tunnel.display_name.clone(),
+        vpn_last_error: tunnel.last_error.clone(),
         started_at: state.started_at,
     })
 }
@@ -202,6 +211,7 @@ async fn connect_openvpn(
             &profile_path,
             &state.openvpn_pid_path,
             &state.openvpn_log_path,
+            state.openvpn_connect_timeout,
         )
         .await
         {
@@ -210,6 +220,7 @@ async fn connect_openvpn(
                 tunnel.connected_at = Some(Utc::now());
             }
             Err(error) => {
+                tracing::warn!(?error, "OpenVPN connect failed");
                 tunnel.status = TunnelStatus::Failed;
                 tunnel.last_error = Some(error.to_string());
             }
@@ -260,6 +271,7 @@ async fn start_openvpn(
     profile_path: &PathBuf,
     pid_path: &PathBuf,
     log_path: &PathBuf,
+    connect_timeout: Duration,
 ) -> anyhow::Result<()> {
     if let Some(parent) = pid_path.parent() {
         fs::create_dir_all(parent)?;
@@ -268,9 +280,19 @@ async fn start_openvpn(
         fs::create_dir_all(parent)?;
     }
 
+    tracing::info!(
+        profile_path = %profile_path.display(),
+        pid_path = %pid_path.display(),
+        log_path = %log_path.display(),
+        connect_timeout_seconds = connect_timeout.as_secs(),
+        "starting OpenVPN"
+    );
+    preflight_tun_device().await?;
     let status = Command::new("openvpn")
         .arg("--config")
         .arg(profile_path)
+        .arg("--verb")
+        .arg("4")
         .arg("--daemon")
         .arg("--writepid")
         .arg(pid_path)
@@ -283,7 +305,139 @@ async fn start_openvpn(
         anyhow::bail!("openvpn exited with {status}");
     }
 
+    if let Err(error) = wait_for_openvpn_ready(log_path, pid_path, connect_timeout).await {
+        let _ = stop_openvpn(pid_path).await;
+        let _ = Command::new("sync").status().await;
+        anyhow::bail!("{error}");
+    }
+
     Ok(())
+}
+
+async fn preflight_tun_device() -> anyhow::Result<()> {
+    let tun_path = PathBuf::from("/dev/net/tun");
+    if !tun_path.exists() {
+        anyhow::bail!("/dev/net/tun is missing; guest kernel/rootfs cannot start OpenVPN");
+    }
+
+    let preflight_ifname = "agtun0";
+    let _ = Command::new("ip")
+        .args(["link", "delete", preflight_ifname])
+        .status()
+        .await;
+    let output = Command::new("ip")
+        .args(["tuntap", "add", "dev", preflight_ifname, "mode", "tun"])
+        .output()
+        .await?;
+    let _ = Command::new("ip")
+        .args(["link", "delete", preflight_ifname])
+        .status()
+        .await;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "guest TUN preflight failed with {}; stdout={}; stderr={}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+
+    tracing::info!("guest TUN preflight succeeded");
+    Ok(())
+}
+
+async fn wait_for_openvpn_ready(
+    log_path: &PathBuf,
+    pid_path: &PathBuf,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let started = tokio::time::Instant::now();
+    let mut last_log = String::new();
+
+    loop {
+        if let Ok(log) = fs::read_to_string(log_path) {
+            last_log = log;
+            if last_log.contains("Initialization Sequence Completed") {
+                tracing::info!(log_path = %log_path.display(), "OpenVPN reported ready");
+                return Ok(());
+            }
+            if let Some(reason) = openvpn_failure_reason(&last_log) {
+                anyhow::bail!(
+                    "OpenVPN failed: {reason}. Recent log: {}",
+                    recent_log_lines(&last_log, 20)
+                );
+            }
+        }
+
+        if !openvpn_pid_is_running(pid_path).await {
+            anyhow::bail!(
+                "OpenVPN process exited before reporting ready. Recent log: {}",
+                recent_log_lines(&last_log, 12)
+            );
+        }
+
+        if started.elapsed() >= timeout {
+            anyhow::bail!(
+                "OpenVPN did not report readiness within {}s. Recent log: {}",
+                timeout.as_secs(),
+                recent_log_lines(&last_log, 12)
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn openvpn_failure_reason(log: &str) -> Option<String> {
+    let markers = [
+        "AUTH_FAILED",
+        "Cannot open TUN/TAP dev",
+        "Exiting due to fatal error",
+        "Options error",
+        "TLS Error",
+        "RESOLVE: Cannot resolve host address",
+        "Network is unreachable",
+    ];
+    log.lines()
+        .rev()
+        .find(|line| markers.iter().any(|marker| line.contains(marker)))
+        .map(|line| line.trim().to_string())
+}
+
+async fn openvpn_pid_is_running(pid_path: &PathBuf) -> bool {
+    let Ok(pid) = fs::read_to_string(pid_path) else {
+        return true;
+    };
+    let pid = pid.trim();
+    if pid.is_empty() {
+        return true;
+    }
+
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid)
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+fn recent_log_lines(log: &str, max_lines: usize) -> String {
+    let mut lines = log
+        .lines()
+        .rev()
+        .take(max_lines)
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    lines.reverse();
+    let summary = lines.join(" | ");
+    if summary.is_empty() {
+        "log is empty".to_string()
+    } else {
+        summary
+    }
 }
 
 async fn stop_openvpn(pid_path: &PathBuf) -> anyhow::Result<()> {

@@ -1,5 +1,10 @@
 use std::{
-    collections::HashMap, env, net::SocketAddr, num::NonZeroU64, path::PathBuf, process::Stdio,
+    collections::HashMap,
+    env,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    num::NonZeroU64,
+    path::PathBuf,
+    process::Stdio,
     time::Duration,
 };
 
@@ -824,7 +829,8 @@ async fn provision_session(state: AppState, session_id: Uuid) -> Result<(), ApiE
         .openvpn_profile
         .clone()
         .ok_or_else(|| bad_request("uploaded tunnel is missing its OpenVPN profile"))?;
-    let vpn_endpoint = parse_openvpn_remote(&openvpn_profile);
+    let (openvpn_profile, vpn_endpoint) =
+        prepare_openvpn_profile_for_stage(session_id, openvpn_profile)?;
     tracing::info!(
         %session_id,
         vpn_remote_host = ?vpn_endpoint.as_ref().map(|endpoint| endpoint.host.as_str()),
@@ -951,6 +957,29 @@ async fn provision_session(state: AppState, session_id: Uuid) -> Result<(), ApiE
             return Ok(());
         }
     };
+    if state.config.stage_provider == StageProvider::Firecracker
+        && shim_response.status != "connected"
+    {
+        let reason = match shim_response.last_error.as_deref() {
+            Some(error) if !error.trim().is_empty() => format!(
+                "stage Shim did not connect OpenVPN: status={}, error={error}",
+                shim_response.status
+            ),
+            _ => format!(
+                "stage Shim did not connect OpenVPN: status={}",
+                shim_response.status
+            ),
+        };
+        tracing::warn!(
+            %session_id,
+            shim_url,
+            status = %shim_response.status,
+            last_error = ?shim_response.last_error,
+            "stage Shim reported unsuccessful OpenVPN connect"
+        );
+        cleanup_failed_start(&state, session_id, &stage, &reason).await?;
+        return Ok(());
+    }
     let now = Utc::now();
     sqlx::query("UPDATE stages SET status = 'healthy', last_health_at = $1 WHERE id = $2")
         .bind(now)
@@ -1360,6 +1389,7 @@ async fn start_firecracker(
             config.stage_rootfs.display()
         )));
     }
+    validate_stage_kernel_has_tun(&config.stage_kernel).await?;
 
     let work_dir = config.stage_work_dir.join(session_id.to_string());
     tracing::info!(
@@ -1468,6 +1498,35 @@ async fn start_firecracker(
     Ok(child)
 }
 
+async fn validate_stage_kernel_has_tun(kernel: &PathBuf) -> Result<(), ApiError> {
+    let bytes = fs::read(kernel)
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to read stage kernel: {error}")))?;
+    if kernel_bytes_have_builtin_tun(&bytes) {
+        return Ok(());
+    }
+
+    Err(bad_gateway(&format!(
+        "stage kernel {} does not appear to include built-in TUN/TAP support. OpenVPN inside the Stage requires CONFIG_TUN=y; replace stage/kernels/vmlinux with a Firecracker-compatible kernel built with CONFIG_TUN=y and rerun aegis-start.",
+        kernel.display()
+    )))
+}
+
+fn kernel_bytes_have_builtin_tun(bytes: &[u8]) -> bool {
+    const NEEDLES: &[&[u8]] = &[
+        b"tun_chr_open",
+        b"tun_chr_ioctl",
+        b"tun_net_init",
+        b"tun_set_iff",
+        b"Universal TUN/TAP",
+        b"/dev/net/tun",
+    ];
+
+    NEEDLES
+        .iter()
+        .any(|needle| bytes.windows(needle.len()).any(|window| window == *needle))
+}
+
 fn session_rootfs_copy_path(config: &AppConfig, session_id: Uuid) -> PathBuf {
     config
         .stage_work_dir
@@ -1509,7 +1568,7 @@ async fn configure_firecracker(
             path_on_host: Some(absolute_path(rootfs_copy)?),
             is_root_device: true,
             is_read_only: Some(false),
-            cache_type: DriveCacheType::Unsafe,
+            cache_type: DriveCacheType::Writeback,
             io_engine: DriveIoEngine::Sync,
             partuuid: None,
             rate_limiter: None,
@@ -1637,6 +1696,10 @@ fn parse_openvpn_remote(profile: &str) -> Option<VpnEndpoint> {
             Some("remote") => {
                 let host = parts.next()?.to_string();
                 let port = parts.next().unwrap_or("1194").to_string();
+                let proto = parts
+                    .next()
+                    .map(|value| value.to_ascii_lowercase())
+                    .unwrap_or_else(|| proto.clone());
                 return Some(VpnEndpoint { host, port, proto });
             }
             _ => {}
@@ -1644,6 +1707,201 @@ fn parse_openvpn_remote(profile: &str) -> Option<VpnEndpoint> {
     }
 
     None
+}
+
+fn prepare_openvpn_profile_for_stage(
+    session_id: Uuid,
+    profile: String,
+) -> Result<(String, Option<VpnEndpoint>), ApiError> {
+    let (profile, stripped_script_directives) = sanitize_openvpn_profile_for_stage(&profile);
+    if stripped_script_directives > 0 {
+        tracing::info!(
+            %session_id,
+            stripped_script_directives,
+            "removed client-side OpenVPN script directives for stage safety"
+        );
+    }
+
+    let Some(endpoint) = parse_openvpn_remote(&profile) else {
+        return Ok((profile, None));
+    };
+    if endpoint.host.parse::<IpAddr>().is_ok() {
+        return Ok((profile, Some(endpoint)));
+    }
+
+    let resolved_ip = resolve_openvpn_remote_ipv4(&endpoint)?;
+    let resolved_host = resolved_ip.to_string();
+    let rewritten_profile = rewrite_first_openvpn_remote_host(&profile, &resolved_host);
+    tracing::info!(
+        %session_id,
+        vpn_remote_host = %endpoint.host,
+        vpn_remote_ip = %resolved_host,
+        vpn_remote_port = %endpoint.port,
+        vpn_remote_proto = %endpoint.proto,
+        "resolved OpenVPN remote for stage bootstrap allowlist"
+    );
+
+    Ok((
+        rewritten_profile,
+        Some(VpnEndpoint {
+            host: resolved_host,
+            port: endpoint.port,
+            proto: endpoint.proto,
+        }),
+    ))
+}
+
+fn sanitize_openvpn_profile_for_stage(profile: &str) -> (String, usize) {
+    let mut sanitized = String::with_capacity(profile.len());
+    let mut stripped = 0usize;
+    let mut inline_block: Option<String> = None;
+
+    for line in profile.lines() {
+        let trimmed = line.trim();
+        if let Some(block) = inline_block.as_deref() {
+            sanitized.push_str(line);
+            sanitized.push('\n');
+            if trimmed.eq_ignore_ascii_case(&format!("</{block}>")) {
+                inline_block = None;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('<') && !trimmed.starts_with("</") {
+            if let Some(end) = trimmed.find('>') {
+                let tag = trimmed[1..end].trim().to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "ca" | "cert" | "key" | "tls-auth" | "tls-crypt" | "secret"
+                ) {
+                    inline_block = Some(tag);
+                }
+            }
+            sanitized.push_str(line);
+            sanitized.push('\n');
+            continue;
+        }
+
+        let directive = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            directive.as_str(),
+            "script-security"
+                | "up"
+                | "down"
+                | "down-pre"
+                | "ipchange"
+                | "route-up"
+                | "route-pre-down"
+                | "learn-address"
+        ) {
+            stripped += 1;
+            continue;
+        }
+
+        sanitized.push_str(line);
+        sanitized.push('\n');
+    }
+
+    if !profile.ends_with('\n') {
+        sanitized.pop();
+    }
+
+    let mut sanitized = ensure_openvpn_pull_filter(
+        &sanitized,
+        "pull-filter ignore \"block-outside-dns\"",
+        "block-outside-dns",
+    );
+    if !profile.ends_with('\n') && sanitized.ends_with('\n') {
+        sanitized.pop();
+    }
+
+    (sanitized, stripped)
+}
+
+fn ensure_openvpn_pull_filter(profile: &str, line_to_add: &str, needle: &str) -> String {
+    let has_filter = profile.lines().any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("pull-filter") && lower.contains(&needle.to_ascii_lowercase())
+    });
+    if has_filter {
+        return profile.to_string();
+    }
+
+    let mut updated = String::with_capacity(profile.len() + line_to_add.len() + 2);
+    updated.push_str(profile);
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(line_to_add);
+    updated.push('\n');
+    updated
+}
+
+fn resolve_openvpn_remote_ipv4(endpoint: &VpnEndpoint) -> Result<IpAddr, ApiError> {
+    let port = endpoint.port.parse::<u16>().map_err(|error| {
+        bad_request(&format!(
+            "OpenVPN remote port is invalid: {} ({error})",
+            endpoint.port
+        ))
+    })?;
+    let addresses = (endpoint.host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| {
+            bad_gateway(&format!(
+                "failed to resolve OpenVPN remote {}:{}: {error}",
+                endpoint.host, endpoint.port
+            ))
+        })?;
+
+    addresses
+        .map(|address| address.ip())
+        .find(|address| address.is_ipv4())
+        .ok_or_else(|| {
+            bad_gateway(&format!(
+                "OpenVPN remote {} resolved without an IPv4 address",
+                endpoint.host
+            ))
+        })
+}
+
+fn rewrite_first_openvpn_remote_host(profile: &str, resolved_host: &str) -> String {
+    let mut rewritten = String::with_capacity(profile.len() + resolved_host.len());
+    let mut replaced = false;
+
+    for line in profile.lines() {
+        if !replaced {
+            let leading_len = line.len() - line.trim_start().len();
+            let leading = &line[..leading_len];
+            let trimmed = line.trim_start();
+            let tokens = trimmed.split_whitespace().collect::<Vec<_>>();
+            if tokens.first() == Some(&"remote") && tokens.len() >= 2 {
+                rewritten.push_str(leading);
+                rewritten.push_str("remote ");
+                rewritten.push_str(resolved_host);
+                for token in tokens.iter().skip(2) {
+                    rewritten.push(' ');
+                    rewritten.push_str(token);
+                }
+                rewritten.push('\n');
+                replaced = true;
+                continue;
+            }
+        }
+
+        rewritten.push_str(line);
+        rewritten.push('\n');
+    }
+
+    if !profile.ends_with('\n') {
+        rewritten.pop();
+    }
+
+    rewritten
 }
 
 async fn stop_session(
@@ -3592,6 +3850,46 @@ mod tests {
         for value in ["0", "false", "no", "n", "off", "", "anything-else"] {
             assert!(!parse_bool_flag(value), "{value} should be false");
         }
+    }
+
+    #[test]
+    fn rewrites_first_openvpn_remote_host() {
+        let profile =
+            "client\nremote vpn.example.test 1337 udp\nremote backup.example.test 443 tcp\n";
+        let rewritten = rewrite_first_openvpn_remote_host(profile, "203.0.113.10");
+
+        assert!(rewritten.contains("remote 203.0.113.10 1337 udp"));
+        assert!(rewritten.contains("remote backup.example.test 443 tcp"));
+    }
+
+    #[test]
+    fn parses_openvpn_remote_line_proto_override() {
+        let endpoint =
+            parse_openvpn_remote("client\nproto udp\nremote vpn.example.test 443 tcp-client\n")
+                .expect("remote endpoint");
+
+        assert_eq!(endpoint.host, "vpn.example.test");
+        assert_eq!(endpoint.port, "443");
+        assert_eq!(endpoint.proto, "tcp-client");
+    }
+
+    #[test]
+    fn sanitizes_openvpn_script_hooks_outside_inline_blocks() {
+        let profile = "client\nscript-security 2\nup /etc/openvpn/update-resolv-conf\n<key>\nup should stay in key material\n</key>\ndown /etc/openvpn/update-resolv-conf\nremote vpn.example.test 1337 udp\n";
+        let (sanitized, stripped) = sanitize_openvpn_profile_for_stage(profile);
+
+        assert_eq!(stripped, 3);
+        assert!(!sanitized.contains("script-security"));
+        assert!(!sanitized.contains("/etc/openvpn/update-resolv-conf"));
+        assert!(sanitized.contains("up should stay in key material"));
+        assert!(sanitized.contains("pull-filter ignore \"block-outside-dns\""));
+    }
+
+    #[test]
+    fn detects_builtin_tun_kernel_markers() {
+        assert!(kernel_bytes_have_builtin_tun(b"...tun_chr_open..."));
+        assert!(kernel_bytes_have_builtin_tun(b"...Universal TUN/TAP..."));
+        assert!(!kernel_bytes_have_builtin_tun(b"...tun_dst_unclone..."));
     }
 
     #[test]

@@ -10,6 +10,7 @@ Orchestrator, Shim, and the Web UI.
 
 EOF
 
+scripts/check-stage-kernel.sh
 scripts/install-netd-helper.sh
 scripts/update-rootfs-shim.sh
 

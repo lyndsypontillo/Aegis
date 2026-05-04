@@ -86,6 +86,8 @@ aegis-db-reset
 aegis-build-static-shim
 aegis-update-rootfs
 aegis-netd-install
+aegis-kernel-check
+aegis-kernel-build
 aegis-stage-network
 aegis-run-stage
 aegis-db-reset
@@ -129,6 +131,7 @@ The Orchestrator reads:
 - `AEGIS_STAGE_ROOTFS`, default `stage/rootfs/kali-aegis.ext4`
 - `AEGIS_SESSION_TIMEOUT_MINUTES`, default `60`
 - `AEGIS_DELETE_SESSION_DISK_ON_PAUSE`, default `true`; deletes the per-session Firecracker `rootfs.ext4` copy when a session is paused so resume starts from a fresh VM.
+- `AEGIS_OPENVPN_CONNECT_TIMEOUT_SECONDS`, Stage Shim default `45`
 
 ## LLM Runtime
 

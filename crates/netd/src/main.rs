@@ -4,6 +4,7 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
 };
 
@@ -151,6 +152,10 @@ fn handle_client(stream: std::os::unix::net::UnixStream) -> anyhow::Result<()> {
     let request: NetdRequest = serde_json::from_str(&line)?;
     tracing::info!(?request, "netd request received");
 
+    let _guard = netd_request_lock().lock().unwrap_or_else(|error| {
+        tracing::warn!("netd request lock was poisoned; continuing with recovered lock");
+        error.into_inner()
+    });
     let response = match handle_request(request) {
         Ok(message) => {
             tracing::info!(message = %message, "netd request completed");
@@ -166,6 +171,11 @@ fn handle_client(stream: std::os::unix::net::UnixStream) -> anyhow::Result<()> {
     serde_json::to_writer(&mut writer, &response)?;
     writer.write_all(b"\n")?;
     Ok(())
+}
+
+fn netd_request_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn handle_request(request: NetdRequest) -> anyhow::Result<String> {
@@ -206,7 +216,10 @@ fn setup_stage(stage: &StageNetworkRequest) -> anyhow::Result<()> {
         &["addr", "add", &stage.host_cidr, "dev", &stage.tap_name],
     )?;
     run("ip", &["link", "set", &stage.tap_name, "up"])?;
+    ensure_ipv4_forwarding()?;
+    install_stage_nat(stage)?;
     install_stage_firewall(stage)?;
+    install_host_rpfilter_allow(stage)?;
     tracing::info!(slot = stage.slot, tap_name = %stage.tap_name, "stage network ready");
     Ok(())
 }
@@ -330,8 +343,9 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
         }
     }
 
-    // Hostname OpenVPN remotes need a resolver-backed allowlist update before we
-    // can safely drop other guest forwarding traffic without blocking VPN connect.
+    // The Orchestrator normally resolves hostname remotes before calling netd.
+    // Keep a non-dropping fallback for manual/dev requests that do not provide
+    // an IP endpoint.
     run(
         "nft",
         &[
@@ -349,10 +363,119 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_ipv4_forwarding() -> anyhow::Result<()> {
+    let path = "/proc/sys/net/ipv4/ip_forward";
+    let current = fs::read_to_string(path).unwrap_or_default();
+    if current.trim() == "1" {
+        return Ok(());
+    }
+
+    fs::write(path, "1\n").context("failed to enable net.ipv4.ip_forward")?;
+    tracing::info!("enabled net.ipv4.ip_forward for stage networking");
+    Ok(())
+}
+
+fn install_stage_nat(stage: &StageNetworkRequest) -> anyhow::Result<()> {
+    if Command::new("nft")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        tracing::warn!("nft not available; skipping stage NAT");
+        return Ok(());
+    }
+
+    let table = "aegis_nat";
+    let chain = format!("stage_{}", stage.slot);
+    tracing::info!(slot = stage.slot, chain, "installing stage NAT");
+    if !nft_exists(["list", "table", "ip", table])? {
+        run("nft", &["add", "table", "ip", table])?;
+    }
+    delete_stage_nat_chain_if_present(&stage.slot.to_string())?;
+    run(
+        "nft",
+        &[
+            "add",
+            "chain",
+            "ip",
+            table,
+            &chain,
+            "{",
+            "type",
+            "nat",
+            "hook",
+            "postrouting",
+            "priority",
+            "100",
+            ";",
+            "policy",
+            "accept",
+            ";",
+            "}",
+        ],
+    )?;
+    let quoted_tap_name = format!("\"{}\"", stage.tap_name);
+    run(
+        "nft",
+        &[
+            "add",
+            "rule",
+            "ip",
+            table,
+            &chain,
+            "ip",
+            "saddr",
+            &stage.guest_ip,
+            "oifname",
+            "!=",
+            &quoted_tap_name,
+            "masquerade",
+        ],
+    )?;
+    Ok(())
+}
+
+fn install_host_rpfilter_allow(stage: &StageNetworkRequest) -> anyhow::Result<()> {
+    if !nft_exists(["list", "chain", "inet", "nixos-fw", "rpfilter-allow"])? {
+        tracing::info!("NixOS rpfilter-allow chain absent; skipping host rpfilter allowance");
+        return Ok(());
+    }
+
+    let comment = stage_rpfilter_comment(stage.slot);
+    delete_nft_rules_with_comment("inet", "nixos-fw", "rpfilter-allow", &comment)?;
+    let quoted_tap_name = format!("\"{}\"", stage.tap_name);
+    let quoted_comment = format!("\"{comment}\"");
+    run(
+        "nft",
+        &[
+            "add",
+            "rule",
+            "inet",
+            "nixos-fw",
+            "rpfilter-allow",
+            "iifname",
+            &quoted_tap_name,
+            "accept",
+            "comment",
+            &quoted_comment,
+        ],
+    )?;
+    tracing::info!(
+        slot = stage.slot,
+        tap_name = %stage.tap_name,
+        "installed NixOS rpfilter allowance for stage TAP"
+    );
+    Ok(())
+}
+
 fn teardown_tap(tap_name: &str) -> anyhow::Result<()> {
     if let Some(slot) = tap_name.strip_prefix("ag") {
         if slot.chars().all(|ch| ch.is_ascii_digit()) {
             delete_stage_chain_if_present(slot)?;
+            delete_stage_nat_chain_if_present(slot)?;
+            delete_stage_rpfilter_allow_if_present(slot)?;
         }
     }
     if Command::new("ip")
@@ -423,18 +546,118 @@ fn cleanup_all() -> anyhow::Result<()> {
         .args(["delete", "table", "inet", "aegis"])
         .stderr(Stdio::null())
         .status();
+    let _ = Command::new("nft")
+        .args(["delete", "table", "ip", "aegis_nat"])
+        .stderr(Stdio::null())
+        .status();
+    delete_all_stage_rpfilter_allow_rules()?;
     Ok(())
 }
 
 fn delete_stage_chain_if_present(slot: &str) -> anyhow::Result<()> {
     let chain = format!("stage_{slot}");
     if nft_exists(["list", "chain", "inet", "aegis", &chain])? {
+        run("nft", &["flush", "chain", "inet", "aegis", &chain])?;
         run("nft", &["delete", "chain", "inet", "aegis", &chain])?;
         tracing::info!(chain, "deleted nft chain");
     } else {
         tracing::info!(chain, "nft chain already absent");
     }
     Ok(())
+}
+
+fn delete_stage_nat_chain_if_present(slot: &str) -> anyhow::Result<()> {
+    let chain = format!("stage_{slot}");
+    if nft_exists(["list", "chain", "ip", "aegis_nat", &chain])? {
+        run("nft", &["flush", "chain", "ip", "aegis_nat", &chain])?;
+        run("nft", &["delete", "chain", "ip", "aegis_nat", &chain])?;
+        tracing::info!(chain, "deleted nft NAT chain");
+    } else {
+        tracing::info!(chain, "nft NAT chain already absent");
+    }
+    Ok(())
+}
+
+fn delete_stage_rpfilter_allow_if_present(slot: &str) -> anyhow::Result<()> {
+    if !nft_exists(["list", "chain", "inet", "nixos-fw", "rpfilter-allow"])? {
+        return Ok(());
+    }
+    delete_nft_rules_with_comment(
+        "inet",
+        "nixos-fw",
+        "rpfilter-allow",
+        &format!("aegis-stage-{slot}-rpfilter"),
+    )
+}
+
+fn delete_all_stage_rpfilter_allow_rules() -> anyhow::Result<()> {
+    if !nft_exists(["list", "chain", "inet", "nixos-fw", "rpfilter-allow"])? {
+        return Ok(());
+    }
+    delete_nft_rules_matching("inet", "nixos-fw", "rpfilter-allow", "aegis-stage-")
+}
+
+fn stage_rpfilter_comment(slot: i32) -> String {
+    format!("aegis-stage-{slot}-rpfilter")
+}
+
+fn delete_nft_rules_with_comment(
+    family: &str,
+    table: &str,
+    chain: &str,
+    comment: &str,
+) -> anyhow::Result<()> {
+    delete_nft_rules_matching(family, table, chain, comment)
+}
+
+fn delete_nft_rules_matching(
+    family: &str,
+    table: &str,
+    chain: &str,
+    marker: &str,
+) -> anyhow::Result<()> {
+    let output = Command::new("nft")
+        .args(["-a", "list", "chain", family, table, chain])
+        .output()
+        .context("failed to list nft chain with handles")?;
+    if !output.status.success() {
+        tracing::info!(
+            family,
+            table,
+            chain,
+            status = %output.status,
+            "nft chain unavailable while deleting marked rules"
+        );
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for handle in stdout
+        .lines()
+        .filter(|line| line.contains(marker))
+        .filter_map(nft_rule_handle)
+    {
+        run(
+            "nft",
+            &["delete", "rule", family, table, chain, "handle", &handle],
+        )?;
+        tracing::info!(
+            family,
+            table,
+            chain,
+            handle,
+            marker,
+            "deleted marked nft rule"
+        );
+    }
+    Ok(())
+}
+
+fn nft_rule_handle(line: &str) -> Option<String> {
+    line.split("# handle ")
+        .nth(1)
+        .and_then(|handle| handle.split_whitespace().next())
+        .map(str::to_string)
 }
 
 fn nft_exists<const N: usize>(args: [&str; N]) -> anyhow::Result<bool> {

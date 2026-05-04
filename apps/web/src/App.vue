@@ -21,6 +21,7 @@ interface Session {
     status: string;
     shim_url: string | null;
     last_health_at: string | null;
+    stage_pid: number | null;
     stage_slot: number | null;
     tap_name: string | null;
     host_ip: string | null;
@@ -41,6 +42,13 @@ interface SessionRealtimeSnapshot {
   events: SessionEvent[];
   server_time: string;
 }
+
+type SessionRealtimeMessage =
+  | SessionRealtimeSnapshot
+  | { kind: 'agent_started'; request_id: string; server_time: string }
+  | { kind: 'agent_result'; request_id: string; result: AgentTurnResult; server_time: string }
+  | { kind: 'agent_error'; request_id: string; error: string; server_time: string }
+  | { kind: 'error'; error: string; server_time?: string };
 
 interface User {
   id: string;
@@ -112,12 +120,19 @@ const chatScroll = ref<HTMLElement | null>(null);
 const sessionSocket = ref<WebSocket | null>(null);
 const sessionSocketSessionId = ref<string | null>(null);
 const pendingInitialAssessmentSessionId = ref<string | null>(null);
+const pendingAgentRequestId = ref<string | null>(null);
 let sessionSocketReconnect: number | undefined;
 
 const selectedSession = computed(() => sessions.value.find((session) => session.id === selectedSessionId.value) ?? null);
 const isAdmin = computed(() => currentUser.value?.role === 'admin');
-const activeChatSession = computed(() => selectedSession.value?.status === 'active' && selectedSession.value?.stage?.status !== 'destroyed');
-const pausedChatSession = computed(() => selectedSession.value?.status === 'paused');
+const staleChatStage = computed(() => {
+  const session = selectedSession.value;
+  if (!session) return false;
+  if (!session.stage) return session.status === 'active';
+  return ['destroyed', 'failed'].includes(session.stage.status) || (session.status === 'active' && !session.stage.stage_pid);
+});
+const activeChatSession = computed(() => selectedSession.value?.status === 'active' && !staleChatStage.value);
+const resumableChatSession = computed(() => ['paused', 'failed'].includes(selectedSession.value?.status ?? '') || staleChatStage.value);
 const canCreateAssessment = computed(() => sessionName.value.trim() && targetIp.value.trim() && tunnelProfile.value.trim());
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -186,16 +201,7 @@ function connectSessionSocket(sessionId: string) {
   sessionSocketSessionId.value = sessionId;
 
   socket.onmessage = (event) => {
-    try {
-      const snapshot = JSON.parse(event.data) as SessionRealtimeSnapshot | { kind: 'error'; error: string };
-      if (snapshot.kind === 'error') {
-        error.value = snapshot.error;
-        return;
-      }
-      void applySessionSnapshot(snapshot);
-    } catch {
-      error.value = 'Received an invalid session update';
-    }
+    void handleSessionSocketMessage(event);
   };
 
   socket.onclose = () => {
@@ -206,6 +212,102 @@ function connectSessionSocket(sessionId: string) {
       sessionSocketReconnect = window.setTimeout(() => connectSessionSocket(sessionId), 1500);
     }
   };
+}
+
+async function handleSessionSocketMessage(event: MessageEvent) {
+    try {
+      const message = JSON.parse(event.data) as SessionRealtimeMessage;
+      switch (message.kind) {
+        case 'snapshot':
+          await applySessionSnapshot(message);
+          return;
+        case 'agent_started':
+          if (!pendingAgentRequestId.value || pendingAgentRequestId.value === message.request_id) {
+            runningAgent.value = true;
+            pendingAgentRequestId.value = message.request_id;
+          }
+          return;
+        case 'agent_result':
+          handleAgentResult(message.request_id, message.result);
+          await refreshEvents();
+          await scrollChat();
+          return;
+        case 'agent_error':
+          if (!pendingAgentRequestId.value || pendingAgentRequestId.value === message.request_id) {
+            error.value = message.error;
+            runningAgent.value = false;
+            pendingAgentRequestId.value = null;
+          }
+          return;
+        case 'error':
+          error.value = message.error;
+          return;
+      }
+    } catch {
+      error.value = 'Received an invalid session update';
+    }
+}
+
+function handleAgentResult(requestId: string, result: AgentTurnResult) {
+  if (pendingAgentRequestId.value && pendingAgentRequestId.value !== requestId) {
+    return;
+  }
+
+  messages.value.push({
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content: result.answer,
+    commands: result.commands,
+    createdAt: new Date().toISOString(),
+  });
+  runningAgent.value = false;
+  pendingAgentRequestId.value = null;
+}
+
+async function ensureOpenSessionSocket(sessionId: string): Promise<WebSocket> {
+  connectSessionSocket(sessionId);
+  const socket = sessionSocket.value;
+  if (!socket) {
+    throw new Error('Session realtime channel is unavailable');
+  }
+
+  if (socket.readyState === WebSocket.OPEN) {
+    return socket;
+  }
+
+  if (socket.readyState !== WebSocket.CONNECTING) {
+    throw new Error('Session realtime channel is not connected');
+  }
+
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out connecting to the session realtime channel'));
+    }, 10000);
+
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      socket.removeEventListener('open', onOpen);
+      socket.removeEventListener('error', onError);
+      socket.removeEventListener('close', onClose);
+    };
+    const onOpen = () => {
+      cleanup();
+      resolve(socket);
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Session realtime channel failed to connect'));
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('Session realtime channel closed before it connected'));
+    };
+
+    socket.addEventListener('open', onOpen);
+    socket.addEventListener('error', onError);
+    socket.addEventListener('close', onClose);
+  });
 }
 
 async function applySessionSnapshot(snapshot: SessionRealtimeSnapshot) {
@@ -303,7 +405,9 @@ function logout() {
   events.value = [];
   messages.value = [];
   pendingInitialAssessmentSessionId.value = null;
+  pendingAgentRequestId.value = null;
   provisioning.value = false;
+  runningAgent.value = false;
   localStorage.removeItem('aegis_token');
   localStorage.removeItem('aegis_user');
 }
@@ -314,7 +418,9 @@ function newAssessment() {
   events.value = [];
   messages.value = [];
   pendingInitialAssessmentSessionId.value = null;
+  pendingAgentRequestId.value = null;
   provisioning.value = false;
+  runningAgent.value = false;
   error.value = null;
 }
 
@@ -333,6 +439,8 @@ async function startAssessment() {
   provisioning.value = true;
   error.value = null;
   messages.value = [];
+  pendingAgentRequestId.value = null;
+  runningAgent.value = false;
   try {
     const session = await request<Session>('/api/sessions', {
       method: 'POST',
@@ -410,31 +518,23 @@ async function sendComposer() {
 async function sendAgentMessage(content: string, includeUserMessage: boolean) {
   if (!selectedSessionId.value) return;
 
+  const sessionId = selectedSessionId.value;
+  const requestId = crypto.randomUUID();
   error.value = null;
   runningAgent.value = true;
+  pendingAgentRequestId.value = requestId;
   if (includeUserMessage) {
     messages.value.push({ id: crypto.randomUUID(), role: 'user', content, createdAt: new Date().toISOString() });
   }
   await scrollChat();
 
   try {
-    const result = await request<AgentTurnResult>(`/api/sessions/${selectedSessionId.value}/agent/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ message: content }),
-    });
-    messages.value.push({
-      id: crypto.randomUUID(),
-      role: 'assistant',
-      content: result.answer,
-      commands: result.commands,
-      createdAt: new Date().toISOString(),
-    });
-    await refreshEvents();
-    await scrollChat();
+    const socket = await ensureOpenSessionSocket(sessionId);
+    socket.send(JSON.stringify({ kind: 'agent_message', request_id: requestId, message: content }));
   } catch (caught) {
     error.value = caught instanceof Error ? caught.message : 'Unexpected error';
-  } finally {
     runningAgent.value = false;
+    pendingAgentRequestId.value = null;
   }
 }
 
@@ -452,6 +552,8 @@ async function scrollChat() {
 async function selectSession(sessionId: string) {
   selectedSessionId.value = sessionId;
   messages.value = [];
+  pendingAgentRequestId.value = null;
+  runningAgent.value = false;
   connectSessionSocket(sessionId);
   await refreshEvents();
 }
@@ -555,7 +657,7 @@ onBeforeUnmount(() => {
           <h2>{{ selectedSession?.name ?? 'New assessment' }}</h2>
         </div>
         <button v-if="activeChatSession" class="danger" :disabled="loading || provisioning" @click="stopSession">Pause</button>
-        <button v-else-if="pausedChatSession" :disabled="loading || provisioning" @click="resumeSession">Resume</button>
+        <button v-else-if="resumableChatSession" :disabled="loading || provisioning" @click="resumeSession">Resume</button>
       </header>
 
       <p v-if="error" class="error inline-error">{{ error }}</p>
@@ -589,8 +691,8 @@ onBeforeUnmount(() => {
       <section v-else class="conversation">
         <div ref="chatScroll" class="messages">
           <article v-if="messages.length === 0" class="empty-chat">
-            <h2>{{ selectedSession?.status === 'active' ? 'Ready for assessment' : 'Assessment paused' }}</h2>
-            <p>{{ selectedSession?.status === 'active' ? 'Ask Aegis what to verify next.' : 'This stage has been dismissed.' }}</p>
+            <h2>{{ activeChatSession ? 'Ready for assessment' : 'Assessment paused' }}</h2>
+            <p>{{ activeChatSession ? 'Ask Aegis what to verify next.' : 'Resume this assessment to spawn a fresh stage.' }}</p>
           </article>
 
           <article v-for="message in messages" :key="message.id" class="message" :class="message.role">

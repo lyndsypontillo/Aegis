@@ -27,7 +27,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     process::{Child, Command},
-    time::sleep,
+    sync::mpsc,
+    time::{MissedTickBehavior, sleep},
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
@@ -244,6 +245,7 @@ struct OpenAiChatRequest {
     model: String,
     messages: Vec<OpenAiChatMessage>,
     temperature: f32,
+    max_tokens: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -300,12 +302,57 @@ struct WsAuth {
     token: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SessionWsClientMessage {
+    AgentMessage { request_id: String, message: String },
+}
+
 #[derive(Debug, Serialize)]
 struct SessionRealtimeSnapshot {
     kind: &'static str,
     session: Session,
     events: Vec<SessionEvent>,
     server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionAgentStarted {
+    kind: &'static str,
+    request_id: String,
+    server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionAgentResult {
+    kind: &'static str,
+    request_id: String,
+    result: AgentTurnResponse,
+    server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionAgentError {
+    kind: &'static str,
+    request_id: String,
+    error: String,
+    server_time: DateTime<Utc>,
+}
+
+enum SessionWsAgentUpdate {
+    Finished {
+        request_id: String,
+        result: Result<AgentTurnResponse, String>,
+    },
+}
+
+#[derive(Debug, FromRow)]
+struct StageRuntimeRow {
+    session_id: Uuid,
+    session_status: String,
+    stage_status: Option<String>,
+    stage_pid: Option<i64>,
+    tap_name: Option<String>,
 }
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
@@ -367,9 +414,13 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or(60),
     };
 
-    let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(180))
+        .build()?;
 
     let state = AppState { db, config, http };
+    reconcile_stale_stage_sessions(&state).await?;
     tokio::spawn(session_timeout_worker(state.clone()));
 
     let app = Router::new()
@@ -628,7 +679,19 @@ async fn queue_session_start(
     session_id: Uuid,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
     let session = load_session(&state.db, session_id).await?;
-    if matches!(session.status.as_str(), "active" | "starting") {
+    if session.status == "active" && session_has_live_stage(&session, &state.config) {
+        return Ok((StatusCode::ACCEPTED, Json(session)));
+    }
+    if session.status == "active" {
+        push_event(
+            &state.db,
+            session_id,
+            "session",
+            "Existing Stage VM is unavailable; respawning a fresh VM",
+        )
+        .await?;
+    }
+    if session.status == "starting" {
         return Ok((StatusCode::ACCEPTED, Json(session)));
     }
     if session.status == "terminated" {
@@ -670,6 +733,22 @@ async fn queue_session_start(
         StatusCode::ACCEPTED,
         Json(load_session(&state.db, session_id).await?),
     ))
+}
+
+fn session_has_live_stage(session: &Session, config: &AppConfig) -> bool {
+    if config.stage_provider != StageProvider::Firecracker {
+        return session.stage.is_some();
+    }
+
+    let Some(stage) = &session.stage else {
+        return false;
+    };
+    if matches!(stage.status.as_str(), "destroyed" | "failed") {
+        return false;
+    }
+    stage
+        .stage_pid
+        .is_some_and(|pid| firecracker_process_is_live(pid, config))
 }
 
 async fn load_tunnel_material(db: &PgPool, session_id: Uuid) -> Result<TunnelMaterial, ApiError> {
@@ -1588,6 +1667,128 @@ async fn dismiss_session(
     Ok(())
 }
 
+async fn reconcile_stale_stage_sessions(state: &AppState) -> anyhow::Result<()> {
+    if state.config.stage_provider != StageProvider::Firecracker {
+        return Ok(());
+    }
+
+    let rows = sqlx::query_as::<_, StageRuntimeRow>(
+        r#"
+        SELECT
+            sessions.id AS session_id,
+            sessions.status AS session_status,
+            stages.status AS stage_status,
+            stages.stage_pid,
+            stages.tap_name
+        FROM sessions
+        LEFT JOIN stages ON stages.session_id = sessions.id
+        WHERE sessions.status IN ('active', 'starting')
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    for row in rows {
+        let reason = stale_stage_reason(&row, &state.config);
+        let Some(reason) = reason else {
+            continue;
+        };
+
+        tracing::warn!(
+            session_id = %row.session_id,
+            session_status = %row.session_status,
+            stage_status = ?row.stage_status,
+            stage_pid = ?row.stage_pid,
+            tap_name = ?row.tap_name,
+            reason,
+            "marking stale session as resumable"
+        );
+
+        if let Some(tap_name) = row.tap_name.as_deref() {
+            if let Err(error) =
+                netd_request(&state.config, NetdRequest::TeardownStage { tap_name }).await
+            {
+                tracing::warn!(
+                    ?error,
+                    session_id = %row.session_id,
+                    tap_name,
+                    "failed to tear down stale TAP during startup reconciliation"
+                );
+            }
+        }
+
+        sqlx::query("UPDATE sessions SET status = 'paused', updated_at = $1 WHERE id = $2")
+            .bind(Utc::now())
+            .bind(row.session_id)
+            .execute(&state.db)
+            .await?;
+        sqlx::query(
+            "UPDATE stages SET status = 'destroyed', stage_pid = NULL WHERE session_id = $1",
+        )
+        .bind(row.session_id)
+        .execute(&state.db)
+        .await?;
+        push_event(
+            &state.db,
+            row.session_id,
+            "session",
+            &format!(
+                "Server startup could not find the Stage VM ({reason}); resume to spawn a fresh VM."
+            ),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(api_error_message(&error).to_string()))?;
+    }
+
+    Ok(())
+}
+
+fn stale_stage_reason(row: &StageRuntimeRow, config: &AppConfig) -> Option<String> {
+    match row.stage_status.as_deref() {
+        None => return Some("missing stage record".to_string()),
+        Some("destroyed" | "failed") => {
+            return Some(format!(
+                "stage is marked {}",
+                row.stage_status.as_deref().unwrap_or("unknown")
+            ));
+        }
+        _ => {}
+    }
+
+    let Some(pid) = row.stage_pid else {
+        return Some("missing Firecracker process id".to_string());
+    };
+    if firecracker_process_is_live(pid, config) {
+        None
+    } else {
+        Some(format!("Firecracker process {pid} is not running"))
+    }
+}
+
+fn firecracker_process_is_live(pid: i64, config: &AppConfig) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if !proc_dir.exists() {
+        return false;
+    }
+
+    let expected = config
+        .firecracker_bin
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("firecracker");
+    match std::fs::read(proc_dir.join("cmdline")) {
+        Ok(cmdline) => {
+            let cmdline = String::from_utf8_lossy(&cmdline);
+            cmdline.contains(expected) || cmdline.contains("firecracker")
+        }
+        Err(_) => true,
+    }
+}
+
 async fn session_timeout_worker(state: AppState) {
     let timeout = ChronoDuration::minutes(state.config.session_timeout_minutes.max(1));
     loop {
@@ -1799,7 +2000,18 @@ async fn run_agent_turn(
 ) -> Result<Json<AgentTurnResponse>, ApiError> {
     let user = current_user(&state.db, &headers).await?;
     ensure_session_access(&state.db, &user, session_id).await?;
-    if payload.message.trim().is_empty() {
+    Ok(Json(
+        execute_agent_turn(&state, session_id, payload.message).await?,
+    ))
+}
+
+async fn execute_agent_turn(
+    state: &AppState,
+    session_id: Uuid,
+    message: String,
+) -> Result<AgentTurnResponse, ApiError> {
+    let message = message.trim().to_string();
+    if message.is_empty() {
         return Err(bad_request("agent message cannot be empty"));
     }
 
@@ -1809,7 +2021,7 @@ async fn run_agent_turn(
     tracing::info!(
         %session_id,
         shim_url,
-        message_len = payload.message.len(),
+        message_len = message.len(),
         "agent turn requested"
     );
     let session = load_session(&state.db, session_id).await?;
@@ -1819,12 +2031,12 @@ async fn run_agent_turn(
         &state.db,
         session_id,
         "agent",
-        &format!("User task: {}", payload.message),
+        &format!("User task: {message}"),
     )
     .await?;
     touch_session(&state.db, session_id).await?;
 
-    let plan = plan_agent_turn(&state, &session, &events, &payload.message).await?;
+    let plan = plan_agent_turn(state, &session, &events, &message).await?;
     push_event(
         &state.db,
         session_id,
@@ -1874,10 +2086,10 @@ async fn run_agent_turn(
         });
     }
 
-    Ok(Json(AgentTurnResponse {
+    Ok(AgentTurnResponse {
         answer: plan.answer,
         commands: executions,
-    }))
+    })
 }
 
 async fn run_stage_command(
@@ -1968,6 +2180,7 @@ async fn openai_compatible_plan(
     let request = OpenAiChatRequest {
         model: state.config.llm_model.clone(),
         temperature: 0.1,
+        max_tokens: 384,
         messages: vec![
             OpenAiChatMessage {
                 role: "system",
@@ -2005,6 +2218,12 @@ async fn openai_compatible_plan(
         .first()
         .map(|choice| choice.message.content.trim())
         .ok_or_else(|| bad_gateway("LLM provider returned no choices"))?;
+    tracing::info!(
+        session_id = %session.id,
+        response_chars = content.chars().count(),
+        response_preview = %truncate_chars(content, 500),
+        "received LLM provider response"
+    );
     parse_llm_plan(content)
 }
 
@@ -2070,19 +2289,104 @@ async fn command_llm_plan(
 fn parse_llm_plan(content: &str) -> Result<LlmPlan, ApiError> {
     let trimmed = content.trim();
     if let Ok(plan) = serde_json::from_str::<LlmPlan>(trimmed) {
-        return Ok(plan);
+        return Ok(normalize_llm_plan(plan));
     }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start < end {
-            if let Ok(plan) = serde_json::from_str::<LlmPlan>(&trimmed[start..=end]) {
-                return Ok(plan);
-            }
+
+    for candidate in json_object_candidates(trimmed) {
+        if let Ok(plan) = serde_json::from_str::<LlmPlan>(candidate) {
+            return Ok(normalize_llm_plan(plan));
         }
     }
 
-    Err(bad_gateway(
-        "LLM response was not valid agent JSON with answer and commands",
-    ))
+    tracing::warn!(
+        response_preview = %truncate_chars(trimmed, 800),
+        "LLM response was not valid agent JSON; returning a no-command fallback"
+    );
+
+    Ok(LlmPlan {
+        answer: if trimmed.is_empty() {
+            "The model returned an empty response. No commands were executed.".to_string()
+        } else {
+            truncate_chars(trimmed, 4000)
+        },
+        commands: Vec::new(),
+    })
+}
+
+fn normalize_llm_plan(mut plan: LlmPlan) -> LlmPlan {
+    plan.answer = plan.answer.trim().to_string();
+    if plan.answer.is_empty() {
+        plan.answer = "The model returned an empty answer. No commands were executed.".to_string();
+    }
+    plan.commands = plan
+        .commands
+        .into_iter()
+        .filter_map(|mut command| {
+            command.command = command.command.trim().to_string();
+            command.purpose = command.purpose.trim().to_string();
+            if command.command.is_empty() {
+                None
+            } else {
+                if command.purpose.is_empty() {
+                    command.purpose = "Run model-planned command".to_string();
+                }
+                Some(command)
+            }
+        })
+        .collect();
+    plan
+}
+
+fn json_object_candidates(input: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, character) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match character {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start_index) = start.take() {
+                        candidates.push(&input[start_index..index + character.len_utf8()]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    candidates
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut truncated = value.chars().take(max_chars).collect::<String>();
+    if value.chars().count() > max_chars {
+        truncated.push_str("...");
+    }
+    truncated
 }
 
 fn agent_system_prompt() -> String {
@@ -2208,51 +2512,109 @@ async fn session_ws(
 
 async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uuid) {
     tracing::info!(%session_id, "session websocket connected");
+    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<SessionWsAgentUpdate>();
+    let mut snapshot_tick = tokio::time::interval(Duration::from_secs(1));
+    snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        let payload = async {
-            let session = load_session(&state.db, session_id).await?;
-            let events = recent_events(&state.db, session_id, 100).await?;
-            Ok::<_, ApiError>(SessionRealtimeSnapshot {
-                kind: "snapshot",
-                session,
-                events,
-                server_time: Utc::now(),
-            })
-        }
-        .await;
-
-        match payload {
-            Ok(snapshot) => {
-                let text = match serde_json::to_string(&snapshot) {
-                    Ok(text) => text,
+        tokio::select! {
+            _ = snapshot_tick.tick() => {
+                match session_ws_snapshot(&state, session_id).await {
+                    Ok(snapshot) => {
+                        if !send_ws_payload(&mut socket, &snapshot, session_id, "snapshot").await {
+                            break;
+                        }
+                    }
                     Err(error) => {
-                        tracing::warn!(?error, %session_id, "failed to encode websocket snapshot");
+                        let payload = serde_json::json!({
+                            "kind": "error",
+                            "error": api_error_message(&error),
+                            "server_time": Utc::now(),
+                        });
+                        let _ = send_ws_payload(&mut socket, &payload, session_id, "error").await;
                         break;
                     }
-                };
-                if socket.send(Message::Text(text.into())).await.is_err() {
-                    break;
                 }
             }
-            Err(error) => {
-                let text = serde_json::json!({
-                    "kind": "error",
-                    "error": api_error_message(&error),
-                    "server_time": Utc::now(),
-                })
-                .to_string();
-                let _ = socket.send(Message::Text(text.into())).await;
-                break;
+            Some(update) = agent_rx.recv() => {
+                match update {
+                    SessionWsAgentUpdate::Finished { request_id, result } => {
+                        match result {
+                            Ok(result) => {
+                                let payload = SessionAgentResult {
+                                    kind: "agent_result",
+                                    request_id,
+                                    result,
+                                    server_time: Utc::now(),
+                                };
+                                if !send_ws_payload(&mut socket, &payload, session_id, "agent_result").await {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                let payload = SessionAgentError {
+                                    kind: "agent_error",
+                                    request_id,
+                                    error,
+                                    server_time: Utc::now(),
+                                };
+                                if !send_ws_payload(&mut socket, &payload, session_id, "agent_error").await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
-
-        tokio::select! {
-            _ = sleep(Duration::from_secs(1)) => {}
             message = socket.next() => {
                 match message {
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(Message::Text(text))) => {
+                        if !handle_session_ws_client_message(
+                            &mut socket,
+                            &state,
+                            session_id,
+                            &agent_tx,
+                            text.as_str(),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        match String::from_utf8(bytes.to_vec()) {
+                            Ok(text) => {
+                                if !handle_session_ws_client_message(
+                                    &mut socket,
+                                    &state,
+                                    session_id,
+                                    &agent_tx,
+                                    &text,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let payload = serde_json::json!({
+                                    "kind": "error",
+                                    "error": "websocket message must be UTF-8 JSON",
+                                    "server_time": Utc::now(),
+                                });
+                                if !send_ws_payload(&mut socket, &payload, session_id, "error").await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
                     Some(Err(error)) => {
                         tracing::warn!(?error, %session_id, "session websocket read failed");
                         break;
@@ -2263,6 +2625,90 @@ async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uui
     }
 
     tracing::info!(%session_id, "session websocket disconnected");
+}
+
+async fn session_ws_snapshot(
+    state: &AppState,
+    session_id: Uuid,
+) -> Result<SessionRealtimeSnapshot, ApiError> {
+    let session = load_session(&state.db, session_id).await?;
+    let events = recent_events(&state.db, session_id, 100).await?;
+    Ok(SessionRealtimeSnapshot {
+        kind: "snapshot",
+        session,
+        events,
+        server_time: Utc::now(),
+    })
+}
+
+async fn handle_session_ws_client_message(
+    socket: &mut WebSocket,
+    state: &AppState,
+    session_id: Uuid,
+    agent_tx: &mpsc::UnboundedSender<SessionWsAgentUpdate>,
+    text: &str,
+) -> bool {
+    match serde_json::from_str::<SessionWsClientMessage>(text) {
+        Ok(SessionWsClientMessage::AgentMessage {
+            request_id,
+            message,
+        }) => {
+            tracing::info!(
+                %session_id,
+                request_id = %request_id,
+                message_len = message.len(),
+                "agent websocket turn requested"
+            );
+            let started = SessionAgentStarted {
+                kind: "agent_started",
+                request_id: request_id.clone(),
+                server_time: Utc::now(),
+            };
+            if !send_ws_payload(socket, &started, session_id, "agent_started").await {
+                return false;
+            }
+
+            let state = state.clone();
+            let agent_tx = agent_tx.clone();
+            tokio::spawn(async move {
+                let result = execute_agent_turn(&state, session_id, message)
+                    .await
+                    .map_err(|error| api_error_message(&error).to_string());
+                let _ = agent_tx.send(SessionWsAgentUpdate::Finished { request_id, result });
+            });
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%session_id, ?error, "invalid session websocket client message");
+            let payload = serde_json::json!({
+                "kind": "error",
+                "error": format!("invalid websocket message: {error}"),
+                "server_time": Utc::now(),
+            });
+            send_ws_payload(socket, &payload, session_id, "error").await
+        }
+    }
+}
+
+async fn send_ws_payload<T: Serialize>(
+    socket: &mut WebSocket,
+    payload: &T,
+    session_id: Uuid,
+    kind: &str,
+) -> bool {
+    let text = match serde_json::to_string(payload) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(?error, %session_id, kind, "failed to encode websocket payload");
+            return false;
+        }
+    };
+
+    if socket.send(Message::Text(text.into())).await.is_err() {
+        return false;
+    }
+
+    true
 }
 
 async fn recent_events(
@@ -2696,4 +3142,28 @@ fn internal_error(error: impl std::fmt::Display) -> ApiError {
             error: "internal server error".to_string(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_first_balanced_llm_json_before_extra_text() {
+        let content =
+            r#"{"answer":"ok","commands":[]} extra text {"answer":"ignored","commands":[]}"#;
+        let plan = parse_llm_plan(content).expect("valid first JSON object");
+
+        assert_eq!(plan.answer, "ok");
+        assert!(plan.commands.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_no_command_answer_for_non_json_llm_text() {
+        let plan = parse_llm_plan("I can summarize this, but I did not emit JSON.")
+            .expect("fallback plan should be returned");
+
+        assert!(plan.answer.contains("I can summarize this"));
+        assert!(plan.commands.is_empty());
+    }
 }

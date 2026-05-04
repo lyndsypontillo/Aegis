@@ -20,8 +20,13 @@ in
   env = {
     DATABASE_URL = databaseUrl;
     AEGIS_MODEL_PATH = "models/DeepHat-V1-7B";
-    AEGIS_LLM_PROVIDER = "command";
+    AEGIS_LLM_PROVIDER = "openai-compatible";
     AEGIS_LLM_BASE_URL = "http://127.0.0.1:8000/v1";
+    AEGIS_LLM_HOST = "127.0.0.1";
+    AEGIS_LLM_PORT = "8000";
+    AEGIS_LLM_DEVICE = "cuda";
+    AEGIS_LLM_DTYPE = "float16";
+    AEGIS_LLM_STARTUP_TIMEOUT = "900";
     AEGIS_LLM_MODEL = "DeepHat-V1-7B";
     AEGIS_LLM_COMMAND = "scripts/deephat-agent-command.sh";
     AEGIS_STAGE_PROVIDER = "firecracker";
@@ -97,6 +102,7 @@ in
   };
 
   processes = {
+    llm.exec = "scripts/with-log.sh .appdata/logs/llm.log scripts/run-llm-server.sh";
     netd.exec = "scripts/with-log.sh .appdata/logs/netd.log scripts/run-netd-dev.sh";
     orchestrator.exec = "scripts/with-log.sh .appdata/logs/orchestrator.log cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/orchestrator --watch crates/netd --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-orchestrator --bin aegis-orchestrator'";
     shim.exec = "scripts/with-log.sh .appdata/logs/shim.log cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/shim --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-shim'";
@@ -137,6 +143,14 @@ in
 
     aegis-stop.exec = ''
       scripts/stop-aegis.sh
+    '';
+
+    aegis-llm-start.exec = ''
+      scripts/start-llm.sh
+    '';
+
+    aegis-llm-stop.exec = ''
+      scripts/stop-llm.sh
     '';
 
     aegis-dev.exec = ''
@@ -181,7 +195,7 @@ in
     echo "Model path: $AEGIS_MODEL_PATH"
     echo "Run 'scripts/setup-llm-python.sh' once to install local DeepHat Python runtime deps."
     echo "Run 'aegis-start' to prepare the netd helper/rootfs and start the full stack."
-    echo "After preparation, 'devenv up' starts Postgres, netd, Orchestrator, Shim, and Web."
+    echo "After preparation, 'devenv up' starts Postgres, LLM, netd, Orchestrator, Shim, and Web."
     echo "Use Ctrl-C to stop the stack; run 'scripts/stop-aegis.sh' to force TAP cleanup."
     echo "Run 'aegis-db-migrate' or 'aegis-db-status' to manage database migrations."
     echo "Run 'aegis-stage-check' to verify host Firecracker prerequisites."

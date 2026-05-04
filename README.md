@@ -44,16 +44,16 @@ This repo uses `devenv`.
 For interactive Firecracker-mode development with Rust watchers and Vite, run:
 
 ```bash
-scripts/install-netd-helper.sh
-devenv up
+aegis-start
 ```
 
-The helper install prompts for sudo once and installs `.appdata/bin/aegis-netd-cap` with file capabilities. After that, `devenv up` starts Postgres, `aegis-netd`, the Orchestrator, Shim, and Web UI without needing an interactive sudo prompt inside process-compose logs. The Orchestrator and Shim are run through `cargo watch`.
+`aegis-start` prepares the netd helper/rootfs, stops any stale detached LLM server from older runs, then hands off to `devenv up`. The helper install prompts for sudo once and installs `.appdata/bin/aegis-netd-cap` with file capabilities. After that, `devenv up` starts Postgres, the GPU-backed DeepHat server, `aegis-netd`, the Orchestrator, Shim, and Web UI without needing an interactive sudo prompt inside process-compose logs. The Orchestrator and Shim are run through `cargo watch`.
 
 Per-process logs are also written under `.appdata/logs/`:
 
 - `.appdata/logs/netd.log`
 - `.appdata/logs/orchestrator.log`
+- `.appdata/logs/llm.log`
 - `.appdata/logs/shim.log`
 - `.appdata/logs/web.log`
 
@@ -67,6 +67,7 @@ That starts:
 
 - Postgres on `127.0.0.1:5433`
 - `aegis-netd` on `.appdata/run/aegis-netd.sock` for the Firecracker path
+- DeepHat OpenAI-compatible server on `127.0.0.1:8000`
 - Orchestrator on `127.0.0.1:8080`
 - Shim on `127.0.0.1:19090`
 - Vue dev server on `127.0.0.1:5173`
@@ -76,6 +77,8 @@ Useful commands:
 ```bash
 aegis-check
 aegis-dev
+aegis-llm-start
+aegis-llm-stop
 aegis-db-migrate
 aegis-db-status
 aegis-db-new add_table_name
@@ -113,8 +116,10 @@ The Orchestrator reads:
 
 - `DATABASE_URL`, default `postgres://aegis:aegis@127.0.0.1:5433/aegis`
 - `AEGIS_MODEL_PATH`, default `models/DeepHat-V1-7B`
-- `AEGIS_LLM_PROVIDER`, default `mock`. Set to `command` to let the Orchestrator invoke the local DeepHat command adapter without exposing another port.
+- `AEGIS_LLM_PROVIDER`, default `mock`. The dev environment sets this to `openai-compatible` and starts the local DeepHat server under `devenv up`.
 - `AEGIS_LLM_BASE_URL`, default `http://127.0.0.1:8000/v1`
+- `AEGIS_LLM_DEVICE`, dev default `cuda`
+- `AEGIS_LLM_DTYPE`, dev default `float16`
 - `AEGIS_LLM_MODEL`, default `DeepHat-V1-7B`
 - `AEGIS_LLM_COMMAND`, default `scripts/deephat-agent-command.sh`
 - `AEGIS_SHIM_URL`, default `http://127.0.0.1:19090`
@@ -126,24 +131,18 @@ The Orchestrator reads:
 
 ## LLM Runtime
 
-The preferred local path is Orchestrator-owned command execution, which avoids exposing another TCP port:
+The preferred local path is the DeepHat process managed by `devenv up`.
+It loads `models/DeepHat-V1-7B` once on the RTX 4090 instead of loading it during each agent turn:
 
 ```bash
 scripts/setup-llm-python.sh
-AEGIS_LLM_PROVIDER=command AEGIS_LLM_COMMAND=scripts/deephat-agent-command.sh devenv up
+aegis-start
 ```
 
-The command adapter reads a JSON prompt on stdin, loads `models/DeepHat-V1-7B`, and writes the agent JSON plan on stdout. `scripts/setup-llm-python.sh` installs CPU PyTorch plus Transformers into the project `.venv`.
-
-The optional server path is still available when `AEGIS_LLM_PROVIDER=openai-compatible`.
-
-The provided DeepHat HuggingFace model can be served locally with:
-
-```bash
-python3 scripts/deephat-openai-server.py --model-path models/DeepHat-V1-7B --port 8000
-```
-
-That script requires Python packages `torch` and `transformers`. If you prefer vLLM, Text Generation Inference, or another local server, expose `/v1/chat/completions` and use:
+`devenv up` starts `scripts/run-llm-server.sh`, exposes `http://127.0.0.1:8000/health`, and writes logs to `.appdata/logs/llm.log`.
+`aegis-llm-start` and `aegis-llm-stop` remain available for manual standalone model debugging.
+On this development machine the intended path is CUDA inference on the RTX 4090. `scripts/setup-llm-python.sh` defaults to CUDA PyTorch wheels; use `AEGIS_LLM_TORCH_FLAVOR=cpu` only for CPU fallback.
+If you prefer vLLM, Text Generation Inference, or another local server, expose `/v1/chat/completions` and use:
 
 ```bash
 AEGIS_LLM_PROVIDER=openai-compatible
@@ -151,7 +150,7 @@ AEGIS_LLM_BASE_URL=http://127.0.0.1:8000/v1
 AEGIS_LLM_MODEL=DeepHat-V1-7B
 ```
 
-The web UI sends tasks to `/api/sessions/:id/agent/messages`. The Orchestrator builds the policy prompt, asks the LLM for a JSON command plan, policy-checks commands, executes them through the Shim, and records events.
+The web UI sends agent tasks over `/api/sessions/:id/ws`, avoiding long browser HTTP requests while the LLM and stage commands run. The Orchestrator builds the policy prompt, asks the LLM for a JSON command plan, policy-checks commands, executes them through the Shim, and records events. The HTTP `/api/sessions/:id/agent/messages` endpoint remains available as a fallback.
 
 Static Shim/rootfs workflow:
 

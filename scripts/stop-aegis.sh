@@ -32,4 +32,5 @@ if [ -f "${NETD_PID_FILE}" ]; then
 fi
 
 rm -f "${NETD_SOCKET}"
+scripts/stop-llm.sh || true
 echo "Aegis stopped."

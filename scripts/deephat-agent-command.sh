@@ -14,4 +14,9 @@ EOF
   exit 1
 fi
 
+"${PYTHON}" - <<'PY'
+import torch
+import transformers
+PY
+
 exec "${PYTHON}" "${ROOT}/scripts/deephat-agent-command.py"

@@ -171,65 +171,7 @@ export AEGIS_OPENVPN_LOG=/var/log/openvpn-aegis.log
 EOF
 sudo chmod 0644 "${ROOTDIR}/etc/aegis/shim.env"
 
-sudo tee "${ROOTDIR}/firecracker-init" >/dev/null <<'EOF'
-#!/bin/sh
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-
-mkdir -p /proc /sys /run /tmp /dev /dev/pts /dev/net /var/log
-
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/net
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs tmpfs /run 2>/dev/null || true
-
-# OpenVPN needs /dev/net/tun. This only works if the guest kernel has TUN support.
-if [ ! -c /dev/net/tun ]; then
-  mknod /dev/net/tun c 10 200 2>/dev/null || true
-  chmod 0666 /dev/net/tun 2>/dev/null || true
-fi
-
-mount -o remount,rw / 2>/dev/null || true
-
-hostname kali-aegis 2>/dev/null || true
-
-mkdir -p /run/sshd
-/usr/sbin/sshd 2>/var/log/sshd-start.log || true
-
-# Only works if your Firecracker config attaches a network device.
-dhclient eth0 >/var/log/dhclient.log 2>&1 || true
-
-echo "OpenVPN is managed by aegis-shim; not autostarting a baked profile." > /var/log/openvpn-aegis.log
-
-if [ -x /usr/local/bin/aegis-shim ]; then
-  echo "Starting aegis-shim..."
-
-  if [ -f /etc/aegis/shim.env ]; then
-    . /etc/aegis/shim.env
-  fi
-
-  nohup /usr/local/bin/aegis-shim ${AEGIS_SHIM_ARGS:-} \
-    >/var/log/aegis-shim.log \
-    2>&1 &
-else
-  echo "Missing /usr/local/bin/aegis-shim" > /var/log/aegis-shim.log
-fi
-
-echo
-echo "Kali Aegis Firecracker shell on ttyS0"
-echo "Serial console has a root shell."
-echo
-echo "Useful checks:"
-echo "  cat /var/log/aegis-shim.log"
-echo "  cat /var/log/openvpn-aegis.log"
-echo "  ps aux | grep -E 'aegis-shim|openvpn'"
-echo
-
-exec setsid sh -c 'exec /bin/bash -l < /dev/ttyS0 > /dev/ttyS0 2>&1'
-EOF
-
-sudo chmod 0755 "${ROOTDIR}/firecracker-init"
+sudo install -D -m 0755 scripts/stage-firecracker-init.sh "${ROOTDIR}/firecracker-init"
 
 sudo tee "${ROOTDIR}/etc/fstab" >/dev/null <<'EOF'
 /dev/vda / ext4 defaults 0 1

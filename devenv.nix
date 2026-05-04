@@ -24,17 +24,22 @@ in
     AEGIS_LLM_BASE_URL = "http://127.0.0.1:8000/v1";
     AEGIS_LLM_MODEL = "DeepHat-V1-7B";
     AEGIS_LLM_COMMAND = "scripts/deephat-agent-command.sh";
-    AEGIS_STAGE_PROVIDER = "mock";
+    AEGIS_STAGE_PROVIDER = "firecracker";
     AEGIS_SHIM_URL = "http://127.0.0.1:19090";
     AEGIS_SHIM_PORT = "19090";
     AEGIS_STAGE_SHIM_PORT = "19090";
     AEGIS_NETD_SOCKET = ".appdata/run/aegis-netd.sock";
+    AEGIS_NETD_HELPER = ".appdata/bin/aegis-netd-cap";
     AEGIS_FIRECRACKER_BIN = "firecracker";
     AEGIS_STAGE_KERNEL = "stage/kernels/vmlinux";
     AEGIS_STAGE_ROOTFS = "stage/rootfs/kali-aegis.ext4";
     AEGIS_STAGE_WORK_DIR = ".stage-work/firecracker";
     AEGIS_MAX_STAGE_SLOTS = "1024";
-    RUST_LOG = "aegis_orchestrator=info,aegis_shim=info,tower_http=info,sqlx=warn";
+    AEGIS_SESSION_TIMEOUT_MINUTES = "60";
+    LD_LIBRARY_PATH = lib.makeLibraryPath [
+      pkgs.stdenv.cc.cc.lib
+    ];
+    RUST_LOG = "aegis_orchestrator=info,aegis_netd=info,aegis_shim=info,tower_http=info,sqlx=warn";
   };
 
   packages = with pkgs; [
@@ -42,6 +47,7 @@ in
     cargo-watch
     firecracker
     git
+    libcap
     iproute2
     iptables
     jq
@@ -55,6 +61,7 @@ in
     python312
     rustToolchain
     rust-analyzer
+    stdenv.cc.cc.lib
     pkgsCross.musl64.stdenv.cc
     socat
     sqlx-cli
@@ -90,9 +97,10 @@ in
   };
 
   processes = {
-    orchestrator.exec = "cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/orchestrator --watch crates/netd --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-orchestrator --bin aegis-orchestrator'";
-    shim.exec = "cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/shim --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-shim'";
-    web.exec = "npm --prefix apps/web run dev -- --host 127.0.0.1";
+    netd.exec = "scripts/with-log.sh .appdata/logs/netd.log scripts/run-netd-dev.sh";
+    orchestrator.exec = "scripts/with-log.sh .appdata/logs/orchestrator.log cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/orchestrator --watch crates/netd --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-orchestrator --bin aegis-orchestrator'";
+    shim.exec = "scripts/with-log.sh .appdata/logs/shim.log cargo watch --watch Cargo.toml --watch Cargo.lock --watch crates/shim --ignore .stage-work --ignore .venv --ignore models --ignore stage --ignore target -x 'run -p aegis-shim'";
+    web.exec = "scripts/with-log.sh .appdata/logs/web.log npm --prefix apps/web run dev -- --host 127.0.0.1";
   };
 
   scripts = {
@@ -114,6 +122,10 @@ in
       scripts/setup-stage-network.sh
     '';
 
+    aegis-netd-install.exec = ''
+      scripts/install-netd-helper.sh
+    '';
+
     aegis-run-stage.exec = ''
       echo "Firecracker stages are now started by the Orchestrator through the Rust Firecracker API client."
       echo "Use: AEGIS_STAGE_PROVIDER=firecracker devenv up"
@@ -128,7 +140,7 @@ in
     '';
 
     aegis-dev.exec = ''
-      scripts/dev.sh
+      scripts/start-aegis.sh
     '';
 
     aegis-db-migrate.exec = ''
@@ -168,8 +180,9 @@ in
     echo "DATABASE_URL=$DATABASE_URL"
     echo "Model path: $AEGIS_MODEL_PATH"
     echo "Run 'scripts/setup-llm-python.sh' once to install local DeepHat Python runtime deps."
-    echo "Run 'scripts/start-aegis.sh' to start Postgres, netd, Orchestrator, Shim, and Web."
-    echo "Run 'scripts/stop-aegis.sh' to stop the stack and remove Aegis TAP devices."
+    echo "Run 'aegis-start' to prepare the netd helper/rootfs and start the full stack."
+    echo "After preparation, 'devenv up' starts Postgres, netd, Orchestrator, Shim, and Web."
+    echo "Use Ctrl-C to stop the stack; run 'scripts/stop-aegis.sh' to force TAP cleanup."
     echo "Run 'aegis-db-migrate' or 'aegis-db-status' to manage database migrations."
     echo "Run 'aegis-stage-check' to verify host Firecracker prerequisites."
   '';

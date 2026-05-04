@@ -77,9 +77,28 @@ mounted=1
 echo "Installing ${SHIM_PATH} into rootfs..."
 ${SUDO} install -D -m 0755 "${SHIM_PATH}" "${MOUNT_DIR}/usr/local/bin/aegis-shim"
 
+echo "Installing Firecracker init script..."
+${SUDO} install -D -m 0755 scripts/stage-firecracker-init.sh "${MOUNT_DIR}/firecracker-init"
+
 echo "Ensuring stage-side tunnel directories exist..."
 ${SUDO} install -d -m 0755 "${MOUNT_DIR}/etc/aegis" "${MOUNT_DIR}/run/aegis" "${MOUNT_DIR}/var/log"
 ${SUDO} install -d -m 0700 "${MOUNT_DIR}/etc/aegis/tunnels"
+
+echo "Refreshing Shim runtime environment..."
+tmp_env="$(mktemp)"
+cat >"${tmp_env}" <<'EOF'
+export AEGIS_ENABLE_SHELL=1
+export AEGIS_ENABLE_OPENVPN=1
+export AEGIS_SHIM_HOST=0.0.0.0
+export AEGIS_SHIM_PORT=19090
+export AEGIS_TUNNEL_DIR=/etc/aegis/tunnels
+export AEGIS_OPENVPN_PID=/run/aegis/openvpn.pid
+export AEGIS_OPENVPN_LOG=/var/log/openvpn-aegis.log
+export AEGIS_SHELL_WORKDIR=/root
+export RUST_LOG=aegis_shim=info,tower_http=info
+EOF
+${SUDO} install -m 0644 "${tmp_env}" "${MOUNT_DIR}/etc/aegis/shim.env"
+rm -f "${tmp_env}"
 
 sync
 

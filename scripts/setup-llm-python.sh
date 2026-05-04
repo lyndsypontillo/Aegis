@@ -15,6 +15,14 @@ uv pip install --python "${VENV}/bin/python" \
   sentencepiece \
   protobuf
 
+"${VENV}/bin/python" - <<'PY'
+import torch
+import transformers
+
+print(f"torch {torch.__version__}")
+print(f"transformers {transformers.__version__}")
+PY
+
 cat <<EOF
 LLM Python environment ready:
   ${VENV}

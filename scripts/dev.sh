@@ -2,14 +2,8 @@
 set -Eeuo pipefail
 
 cat <<'EOF'
-Starting Aegis dev stack through devenv.
-
-Processes:
-  orchestrator  cargo-watch
-  shim          cargo-watch
-  web           Vite dev server
-  postgres      devenv service
+Starting Aegis dev stack.
 
 EOF
 
-exec devenv up
+exec scripts/start-aegis.sh

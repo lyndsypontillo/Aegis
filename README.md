@@ -41,21 +41,21 @@ The current backend stores MVP state in Postgres. Firecracker orchestration, sta
 
 This repo uses `devenv`.
 
-For interactive mock-mode development with Rust watchers and Vite, run:
+For interactive Firecracker-mode development with Rust watchers and Vite, run:
 
 ```bash
-aegis-dev
+scripts/install-netd-helper.sh
+devenv up
 ```
 
-This delegates to `devenv up`; the Orchestrator and Shim are run through `cargo watch`.
+The helper install prompts for sudo once and installs `.appdata/bin/aegis-netd-cap` with file capabilities. After that, `devenv up` starts Postgres, `aegis-netd`, the Orchestrator, Shim, and Web UI without needing an interactive sudo prompt inside process-compose logs. The Orchestrator and Shim are run through `cargo watch`.
 
-For the full Firecracker path, run:
+Per-process logs are also written under `.appdata/logs/`:
 
-```bash
-scripts/start-aegis.sh
-```
-
-This builds `aegis-netd`, prompts for sudo once to start it, then starts the dev stack in Firecracker mode.
+- `.appdata/logs/netd.log`
+- `.appdata/logs/orchestrator.log`
+- `.appdata/logs/shim.log`
+- `.appdata/logs/web.log`
 
 Stop everything and remove Aegis TAP devices with:
 
@@ -82,6 +82,7 @@ aegis-db-new add_table_name
 aegis-db-reset
 aegis-build-static-shim
 aegis-update-rootfs
+aegis-netd-install
 aegis-stage-network
 aegis-run-stage
 aegis-db-reset
@@ -121,6 +122,7 @@ The Orchestrator reads:
 - `AEGIS_FIRECRACKER_BIN`, default `firecracker`
 - `AEGIS_STAGE_KERNEL`, default `stage/kernels/vmlinux`
 - `AEGIS_STAGE_ROOTFS`, default `stage/rootfs/kali-aegis.ext4`
+- `AEGIS_SESSION_TIMEOUT_MINUTES`, default `60`
 
 ## LLM Runtime
 

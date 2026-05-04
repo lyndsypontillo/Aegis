@@ -1,14 +1,24 @@
-use std::{env, net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+use std::{env, net::SocketAddr, num::NonZeroU64, path::PathBuf, process::Stdio, time::Duration};
 
 use aegis_orchestrator::auth::{new_token, token_hash, verify_password};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{
+        Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use firecracker::sdk::{
+    VmBuilder,
+    types::{
+        BootSource, Drive, DriveCacheType, DriveIoEngine, MachineConfiguration, NetworkInterface,
+    },
+};
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
@@ -46,6 +56,7 @@ struct AppConfig {
     stage_work_dir: PathBuf,
     netd_socket: PathBuf,
     max_stage_slots: i32,
+    session_timeout_minutes: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +94,7 @@ struct SessionRow {
     id: Uuid,
     owner_id: Uuid,
     name: String,
+    target_ip: Option<String>,
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -93,6 +105,7 @@ struct Session {
     id: Uuid,
     owner_id: Uuid,
     name: String,
+    target_ip: Option<String>,
     status: String,
     tunnel: Option<ConnectionTunnel>,
     stage: Option<Stage>,
@@ -152,6 +165,7 @@ struct LoginResponse {
 #[derive(Debug, Deserialize)]
 struct CreateSessionRequest {
     name: String,
+    target_ip: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,6 +295,19 @@ struct ErrorResponse {
     error: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct WsAuth {
+    token: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionRealtimeSnapshot {
+    kind: &'static str,
+    session: Session,
+    events: Vec<SessionEvent>,
+    server_time: DateTime<Utc>,
+}
+
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
 #[tokio::main]
@@ -334,11 +361,16 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1024),
+        session_timeout_minutes: env::var("AEGIS_SESSION_TIMEOUT_MINUTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(60),
     };
 
     let http = Client::builder().timeout(Duration::from_secs(20)).build()?;
 
     let state = AppState { db, config, http };
+    tokio::spawn(session_timeout_worker(state.clone()));
 
     let app = Router::new()
         .route("/api/health", get(health))
@@ -346,7 +378,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{session_id}", get(get_session))
         .route("/api/sessions/{session_id}/start", post(start_session))
+        .route("/api/sessions/{session_id}/resume", post(resume_session))
         .route("/api/sessions/{session_id}/stop", post(stop_session))
+        .route("/api/sessions/{session_id}/ws", get(session_ws))
         .route(
             "/api/sessions/{session_id}/agent/commands",
             post(run_agent_command),
@@ -500,13 +534,14 @@ async fn create_session(
     let session_id = Uuid::new_v4();
     sqlx::query(
         r#"
-        INSERT INTO sessions (id, owner_id, name, status, created_at, updated_at)
-        VALUES ($1, $2, $3, 'created', $4, $4)
+        INSERT INTO sessions (id, owner_id, name, target_ip, status, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, 'created', $5, $5)
         "#,
     )
     .bind(session_id)
     .bind(user.id)
-    .bind(payload.name)
+    .bind(payload.name.trim())
+    .bind(validate_target_ip(&payload.target_ip)?)
     .bind(now)
     .execute(&state.db)
     .await
@@ -581,24 +616,110 @@ async fn start_session(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(session_id): Path<Uuid>,
-) -> Result<Json<Session>, ApiError> {
+) -> Result<(StatusCode, Json<Session>), ApiError> {
     let user = current_user(&state.db, &headers).await?;
     ensure_session_access(&state.db, &user, session_id).await?;
+    tracing::info!(%session_id, user_id = %user.id, "session start requested");
+    queue_session_start(state, session_id).await
+}
+
+async fn queue_session_start(
+    state: AppState,
+    session_id: Uuid,
+) -> Result<(StatusCode, Json<Session>), ApiError> {
+    let session = load_session(&state.db, session_id).await?;
+    if matches!(session.status.as_str(), "active" | "starting") {
+        return Ok((StatusCode::ACCEPTED, Json(session)));
+    }
+    if session.status == "terminated" {
+        return Err(bad_request("terminated sessions cannot be resumed"));
+    }
+
+    load_tunnel_material(&state.db, session_id).await?;
+
+    sqlx::query("UPDATE sessions SET status = 'starting', updated_at = $1 WHERE id = $2")
+        .bind(Utc::now())
+        .bind(session_id)
+        .execute(&state.db)
+        .await
+        .map_err(internal_error)?;
+    push_event(&state.db, session_id, "stage", "Stage provisioning queued").await?;
+
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        if let Err(error) = provision_session(task_state.clone(), session_id).await {
+            let reason = api_error_message(&error).to_string();
+            tracing::warn!(
+                %session_id,
+                error = %reason,
+                "background stage provisioning failed"
+            );
+            if let Err(mark_error) =
+                mark_session_start_failed(&task_state.db, session_id, &reason).await
+            {
+                tracing::warn!(
+                    %session_id,
+                    error = api_error_message(&mark_error),
+                    "failed to mark session start failure"
+                );
+            }
+        }
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(load_session(&state.db, session_id).await?),
+    ))
+}
+
+async fn load_tunnel_material(db: &PgPool, session_id: Uuid) -> Result<TunnelMaterial, ApiError> {
     let tunnel = sqlx::query_as::<_, TunnelMaterial>(
         "SELECT display_name, openvpn_profile FROM connection_tunnels WHERE session_id = $1",
     )
     .bind(session_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
     .map_err(internal_error)?
     .ok_or_else(|| bad_request("upload a connection tunnel before starting"))?;
 
+    if tunnel.openvpn_profile.is_none() {
+        return Err(bad_request(
+            "uploaded tunnel is missing its OpenVPN profile",
+        ));
+    }
+
+    Ok(tunnel)
+}
+
+async fn provision_session(state: AppState, session_id: Uuid) -> Result<(), ApiError> {
+    let tunnel = load_tunnel_material(&state.db, session_id).await?;
     let openvpn_profile = tunnel
         .openvpn_profile
+        .clone()
         .ok_or_else(|| bad_request("uploaded tunnel is missing its OpenVPN profile"))?;
-
     let vpn_endpoint = parse_openvpn_remote(&openvpn_profile);
+    tracing::info!(
+        %session_id,
+        vpn_remote_host = ?vpn_endpoint.as_ref().map(|endpoint| endpoint.host.as_str()),
+        vpn_remote_port = ?vpn_endpoint.as_ref().map(|endpoint| endpoint.port.as_str()),
+        vpn_remote_proto = ?vpn_endpoint.as_ref().map(|endpoint| endpoint.proto.as_str()),
+        "parsed OpenVPN remote"
+    );
     let reserved_stage = reserve_stage(&state.db, &state.config, session_id).await?;
+    if let Some(network) = &reserved_stage.network {
+        tracing::info!(
+            %session_id,
+            stage_id = %reserved_stage.id,
+            slot = network.slot,
+            tap_name = %network.tap_name,
+            host_ip = %network.host_ip,
+            guest_ip = %network.guest_ip,
+            shim_url = %network.shim_url,
+            "reserved stage network"
+        );
+    } else {
+        tracing::info!(%session_id, stage_id = %reserved_stage.id, "reserved mock stage");
+    }
     let stage = match spawn_stage(
         &state.config,
         session_id,
@@ -609,17 +730,18 @@ async fn start_session(
     {
         Ok(stage) => stage,
         Err(error) => {
+            tracing::warn!(
+                %session_id,
+                error = api_error_message(&error),
+                "failed to spawn stage"
+            );
             mark_stage_failed(&state.db, reserved_stage.id).await?;
-            return Err(error);
+            let reason = api_error_message(&error).to_string();
+            mark_session_start_failed(&state.db, session_id, &reason).await?;
+            return Ok(());
         }
     };
     let now = Utc::now();
-    sqlx::query("UPDATE sessions SET status = 'active', updated_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(session_id)
-        .execute(&state.db)
-        .await
-        .map_err(internal_error)?;
     sqlx::query(
         "UPDATE connection_tunnels SET status = 'stage_connect_requested' WHERE session_id = $1",
     )
@@ -647,7 +769,7 @@ async fn start_session(
     )
     .bind(stage.id)
     .bind(session_id)
-    .bind(&stage.status)
+    .bind("booting")
     .bind(&stage.shim_url)
     .bind(now)
     .bind(stage.stage_pid)
@@ -668,8 +790,15 @@ async fn start_session(
 
     let shim_url = stage.shim_url.as_deref().unwrap_or(&state.config.shim_url);
     if let Err(error) = wait_for_shim(&state.http, shim_url).await {
-        cleanup_failed_start(&state, session_id, &stage).await?;
-        return Err(error);
+        let reason = api_error_message(&error).to_string();
+        tracing::warn!(
+            %session_id,
+            shim_url,
+            error = %reason,
+            "stage Shim did not become ready"
+        );
+        cleanup_failed_start(&state, session_id, &stage, &reason).await?;
+        return Ok(());
     }
 
     let shim_response = connect_stage_tunnel(
@@ -684,10 +813,30 @@ async fn start_session(
     let shim_response = match shim_response {
         Ok(response) => response,
         Err(error) => {
-            cleanup_failed_start(&state, session_id, &stage).await?;
-            return Err(error);
+            let reason = api_error_message(&error).to_string();
+            tracing::warn!(
+                %session_id,
+                shim_url,
+                error = %reason,
+                "stage Shim tunnel connect failed"
+            );
+            cleanup_failed_start(&state, session_id, &stage, &reason).await?;
+            return Ok(());
         }
     };
+    let now = Utc::now();
+    sqlx::query("UPDATE stages SET status = 'healthy', last_health_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(stage.id)
+        .execute(&state.db)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("UPDATE sessions SET status = 'active', updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(session_id)
+        .execute(&state.db)
+        .await
+        .map_err(internal_error)?;
     sqlx::query("UPDATE connection_tunnels SET status = $1 WHERE session_id = $2")
         .bind(&shim_response.status)
         .bind(session_id)
@@ -713,12 +862,11 @@ async fn start_session(
 
     push_event(&state.db, session_id, "agent", "Agent session ready").await?;
 
-    Ok(Json(load_session(&state.db, session_id).await?))
+    Ok(())
 }
 
 struct SpawnedStage {
     id: Uuid,
-    status: String,
     shim_url: Option<String>,
     stage_pid: Option<i64>,
     stage_slot: Option<i32>,
@@ -799,6 +947,7 @@ async fn reserve_stage(
                     ON CONFLICT (session_id) DO UPDATE
                     SET status = 'provisioning',
                         shim_url = EXCLUDED.shim_url,
+                        last_health_at = NULL,
                         stage_pid = NULL,
                         stage_slot = EXCLUDED.stage_slot,
                         tap_name = EXCLUDED.tap_name,
@@ -904,6 +1053,7 @@ async fn cleanup_failed_start(
     state: &AppState,
     session_id: Uuid,
     stage: &SpawnedStage,
+    reason: &str,
 ) -> Result<(), ApiError> {
     if let Some(pid) = stage.stage_pid {
         if let Err(error) = terminate_stage_process(pid).await {
@@ -934,7 +1084,49 @@ async fn cleanup_failed_start(
         .execute(&state.db)
         .await
         .map_err(internal_error)?;
-    push_event(&state.db, session_id, "stage", "Stage start failed").await?;
+    push_event(
+        &state.db,
+        session_id,
+        "stage",
+        &format!("Stage start failed: {reason}"),
+    )
+    .await?;
+    if matches!(state.config.stage_provider, StageProvider::Firecracker) {
+        let console = state
+            .config
+            .stage_work_dir
+            .join(session_id.to_string())
+            .join("console.log");
+        push_event(
+            &state.db,
+            session_id,
+            "stage",
+            &format!("Firecracker console log: {}", console.display()),
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn mark_session_start_failed(
+    db: &PgPool,
+    session_id: Uuid,
+    reason: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE sessions SET status = 'failed', updated_at = $1 WHERE id = $2")
+        .bind(Utc::now())
+        .bind(session_id)
+        .execute(db)
+        .await
+        .map_err(internal_error)?;
+    push_event(
+        db,
+        session_id,
+        "stage",
+        &format!("Stage start failed: {reason}"),
+    )
+    .await?;
 
     Ok(())
 }
@@ -948,7 +1140,6 @@ async fn spawn_stage(
     match config.stage_provider {
         StageProvider::Mock => Ok(SpawnedStage {
             id: reserved_stage.id,
-            status: "healthy".to_string(),
             shim_url: Some(config.shim_url.clone()),
             stage_pid: None,
             stage_slot: None,
@@ -961,7 +1152,15 @@ async fn spawn_stage(
                 .network
                 .as_ref()
                 .ok_or_else(|| bad_gateway("missing reserved stage network"))?;
-            netd_request(
+            tracing::info!(
+                %session_id,
+                slot = network.slot,
+                tap_name = %network.tap_name,
+                host_cidr = %network.host_cidr,
+                guest_ip = %network.guest_ip,
+                "requesting netd stage setup"
+            );
+            let netd_message = netd_request(
                 config,
                 NetdRequest::SetupStage {
                     slot: network.slot,
@@ -974,6 +1173,7 @@ async fn spawn_stage(
                 },
             )
             .await?;
+            tracing::info!(%session_id, message = %netd_message, "netd stage setup complete");
 
             let mut child = match start_firecracker(config, session_id, network).await {
                 Ok(child) => child,
@@ -1005,7 +1205,6 @@ async fn spawn_stage(
 
             Ok(SpawnedStage {
                 id: reserved_stage.id,
-                status: "healthy".to_string(),
                 shim_url: Some(network.shim_url.clone()),
                 stage_pid: pid,
                 stage_slot: Some(network.slot),
@@ -1036,22 +1235,59 @@ async fn start_firecracker(
     }
 
     let work_dir = config.stage_work_dir.join(session_id.to_string());
+    tracing::info!(
+        %session_id,
+        work_dir = %work_dir.display(),
+        kernel = %config.stage_kernel.display(),
+        rootfs = %config.stage_rootfs.display(),
+        "preparing Firecracker stage"
+    );
     fs::create_dir_all(&work_dir)
         .await
         .map_err(|error| bad_gateway(&format!("failed to create stage work dir: {error}")))?;
     let sock = work_dir.join("firecracker.sock");
     let log = work_dir.join("firecracker.log");
     let metrics = work_dir.join("metrics.json");
+    let console = work_dir.join("console.log");
+    let firecracker_stderr = work_dir.join("firecracker.stderr.log");
     let rootfs_copy = work_dir.join("rootfs.ext4");
 
     let _ = fs::remove_file(&sock).await;
     let _ = fs::remove_file(&metrics).await;
+    let _ = fs::remove_file(&console).await;
+    let _ = fs::remove_file(&firecracker_stderr).await;
     fs::write(&metrics, "{}\n")
         .await
         .map_err(|error| bad_gateway(&format!("failed to initialize metrics file: {error}")))?;
     fs::copy(&config.stage_rootfs, &rootfs_copy)
         .await
         .map_err(|error| bad_gateway(&format!("failed to copy stage rootfs: {error}")))?;
+    tracing::info!(
+        %session_id,
+        rootfs_copy = %rootfs_copy.display(),
+        "copied stage rootfs"
+    );
+
+    let console_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&console)
+        .map_err(|error| {
+            bad_gateway(&format!(
+                "failed to open Firecracker console log {}: {error}",
+                console.display()
+            ))
+        })?;
+    let firecracker_stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&firecracker_stderr)
+        .map_err(|error| {
+            bad_gateway(&format!(
+                "failed to open Firecracker stderr log {}: {error}",
+                firecracker_stderr.display()
+            ))
+        })?;
 
     let mut child = Command::new(&config.firecracker_bin)
         .arg("--api-sock")
@@ -1059,12 +1295,13 @@ async fn start_firecracker(
         .arg("--log-path")
         .arg(&log)
         .arg("--level")
-        .arg("Info")
+        .arg("Debug")
         .arg("--metrics-path")
         .arg(&metrics)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(console_file))
+        .stderr(Stdio::from(firecracker_stderr_file))
+        .kill_on_drop(true)
         .spawn()
         .map_err(|error| {
             bad_gateway(&format!(
@@ -1072,11 +1309,22 @@ async fn start_firecracker(
                 config.firecracker_bin.display()
             ))
         })?;
+    tracing::info!(
+        %session_id,
+        pid = ?child.id(),
+        socket = %sock.display(),
+        log = %log.display(),
+        metrics = %metrics.display(),
+        console = %console.display(),
+        stderr = %firecracker_stderr.display(),
+        "Firecracker process spawned"
+    );
 
     if let Err(error) = wait_for_unix_socket(&sock).await {
         let _ = child.kill().await;
         return Err(error);
     }
+    tracing::info!(%session_id, socket = %sock.display(), "Firecracker API socket ready");
 
     let boot_args = format!(
         "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/firecracker-init ip={}::{}:255.255.255.252:kali-aegis:eth0:off",
@@ -1088,6 +1336,7 @@ async fn start_firecracker(
         let _ = child.kill().await;
         return Err(error);
     }
+    tracing::info!(%session_id, "Firecracker VM configured and started");
 
     Ok(child)
 }
@@ -1099,65 +1348,49 @@ async fn configure_firecracker(
     rootfs_copy: &PathBuf,
     boot_args: String,
 ) -> Result<(), ApiError> {
-    fc_put(
-        sock,
-        "/machine-config",
-        serde_json::json!({"vcpu_count": 2, "mem_size_mib": 2048, "smt": false}),
-    )
-    .await?;
-    fc_put(
-        sock,
-        "/boot-source",
-        serde_json::json!({
-            "kernel_image_path": absolute_path(&config.stage_kernel)?,
-            "boot_args": boot_args
-        }),
-    )
-    .await?;
-    fc_put(
-        sock,
-        "/drives/rootfs",
-        serde_json::json!({
-            "drive_id": "rootfs",
-            "path_on_host": absolute_path(rootfs_copy)?,
-            "is_root_device": true,
-            "is_read_only": false
-        }),
-    )
-    .await?;
-    fc_put(
-        sock,
-        "/network-interfaces/eth0",
-        serde_json::json!({
-            "iface_id": "eth0",
-            "guest_mac": network.guest_mac,
-            "host_dev_name": network.tap_name
-        }),
-    )
-    .await?;
-    fc_put(
-        sock,
-        "/actions",
-        serde_json::json!({"action_type": "InstanceStart"}),
-    )
-    .await?;
-
-    Ok(())
-}
-
-async fn fc_put(sock: &PathBuf, path: &str, body: serde_json::Value) -> Result<(), ApiError> {
-    let body = body.to_string();
-    let request = format!(
-        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    tracing::info!(
+        socket = %sock.display(),
+        tap_name = %network.tap_name,
+        guest_mac = %network.guest_mac,
+        guest_ip = %network.guest_ip,
+        host_ip = %network.host_ip,
+        "configuring Firecracker VM"
     );
-    let response = unix_http_request(sock, request.into_bytes()).await?;
-    if !response.starts_with("HTTP/1.1 2") && !response.starts_with("HTTP/1.0 2") {
-        return Err(bad_gateway(&format!(
-            "Firecracker API rejected {path}: {}",
-            response.lines().next().unwrap_or("invalid response")
-        )));
-    }
+    VmBuilder::new(sock)
+        .boot_source(BootSource {
+            kernel_image_path: absolute_path(&config.stage_kernel)?,
+            boot_args: Some(boot_args),
+            initrd_path: None,
+        })
+        .machine_config(MachineConfiguration {
+            vcpu_count: NonZeroU64::new(2).expect("static vCPU count is non-zero"),
+            mem_size_mib: 2048,
+            smt: false,
+            track_dirty_pages: false,
+            cpu_template: None,
+            huge_pages: None,
+        })
+        .drive(Drive {
+            drive_id: "rootfs".to_string(),
+            path_on_host: Some(absolute_path(rootfs_copy)?),
+            is_root_device: true,
+            is_read_only: Some(false),
+            cache_type: DriveCacheType::Unsafe,
+            io_engine: DriveIoEngine::Sync,
+            partuuid: None,
+            rate_limiter: None,
+            socket: None,
+        })
+        .network_interface(NetworkInterface {
+            iface_id: "eth0".to_string(),
+            guest_mac: Some(network.guest_mac.clone()),
+            host_dev_name: network.tap_name.clone(),
+            rx_rate_limiter: None,
+            tx_rate_limiter: None,
+        })
+        .start()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to configure Firecracker VM: {error}")))?;
 
     Ok(())
 }
@@ -1177,6 +1410,12 @@ async fn wait_for_unix_socket(sock: &PathBuf) -> Result<(), ApiError> {
 }
 
 async fn netd_request(config: &AppConfig, request: NetdRequest<'_>) -> Result<String, ApiError> {
+    let request_debug = format!("{request:?}");
+    tracing::info!(
+        request = %request_debug,
+        socket = %config.netd_socket.display(),
+        "sending netd request"
+    );
     let body = serde_json::to_vec(&request)
         .map_err(|error| bad_gateway(&format!("failed to encode netd request: {error}")))?;
     let mut payload = body;
@@ -1185,8 +1424,10 @@ async fn netd_request(config: &AppConfig, request: NetdRequest<'_>) -> Result<St
     let response: NetdResponse = serde_json::from_str(&response)
         .map_err(|error| bad_gateway(&format!("invalid netd response: {error}")))?;
     if response.ok {
+        tracing::info!(request = %request_debug, message = %response.message, "netd request succeeded");
         Ok(response.message)
     } else {
+        tracing::warn!(request = %request_debug, message = %response.message, "netd request failed");
         Err(bad_gateway(&format!(
             "netd rejected request: {}",
             response.message
@@ -1195,6 +1436,7 @@ async fn netd_request(config: &AppConfig, request: NetdRequest<'_>) -> Result<St
 }
 
 async fn netd_teardown_socket(socket: &PathBuf, tap_name: &str) -> Result<String, ApiError> {
+    tracing::info!(tap_name, socket = %socket.display(), "sending netd teardown request");
     let body = serde_json::to_vec(&NetdRequest::TeardownStage { tap_name })
         .map_err(|error| bad_gateway(&format!("failed to encode netd request: {error}")))?;
     let mut payload = body;
@@ -1203,8 +1445,10 @@ async fn netd_teardown_socket(socket: &PathBuf, tap_name: &str) -> Result<String
     let response: NetdResponse = serde_json::from_str(&response)
         .map_err(|error| bad_gateway(&format!("invalid netd response: {error}")))?;
     if response.ok {
+        tracing::info!(tap_name, message = %response.message, "netd teardown succeeded");
         Ok(response.message)
     } else {
+        tracing::warn!(tap_name, message = %response.message, "netd teardown failed");
         Err(bad_gateway(&format!(
             "netd rejected request: {}",
             response.message
@@ -1233,29 +1477,6 @@ async fn unix_json_line_request(sock: &PathBuf, request: Vec<u8>) -> Result<Stri
         .read_to_string(&mut response)
         .await
         .map_err(|error| bad_gateway(&format!("failed to read netd response: {error}")))?;
-    Ok(response)
-}
-
-async fn unix_http_request(sock: &PathBuf, request: Vec<u8>) -> Result<String, ApiError> {
-    let mut stream = UnixStream::connect(sock)
-        .await
-        .map_err(|error| bad_gateway(&format!("failed to connect to Firecracker API: {error}")))?;
-    stream.write_all(&request).await.map_err(|error| {
-        bad_gateway(&format!("failed to write Firecracker API request: {error}"))
-    })?;
-    stream.shutdown().await.map_err(|error| {
-        bad_gateway(&format!(
-            "failed to finish Firecracker API request: {error}"
-        ))
-    })?;
-
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .map_err(|error| {
-            bad_gateway(&format!("failed to read Firecracker API response: {error}"))
-        })?;
     Ok(response)
 }
 
@@ -1298,6 +1519,31 @@ async fn stop_session(
 ) -> Result<Json<Session>, ApiError> {
     let user = current_user(&state.db, &headers).await?;
     ensure_session_access(&state.db, &user, session_id).await?;
+    dismiss_session(
+        &state,
+        session_id,
+        "Session paused; stage dismissed",
+        "paused",
+    )
+    .await?;
+
+    Ok(Json(load_session(&state.db, session_id).await?))
+}
+
+async fn resume_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Session>), ApiError> {
+    start_session(State(state), headers, Path(session_id)).await
+}
+
+async fn dismiss_session(
+    state: &AppState,
+    session_id: Uuid,
+    event_message: &str,
+    session_status: &str,
+) -> Result<(), ApiError> {
     if let Some(shim_url) = stage_shim_url(&state.db, session_id).await? {
         if let Err(error) = disconnect_stage_tunnel(&state.http, &shim_url).await {
             tracing::warn!(?error, %session_id, "failed to disconnect stage tunnel");
@@ -1305,7 +1551,7 @@ async fn stop_session(
                 &state.db,
                 session_id,
                 "tunnel",
-                "Stage tunnel disconnect request failed; continuing termination",
+                "Stage tunnel disconnect request failed; continuing teardown",
             )
             .await?;
         }
@@ -1325,7 +1571,8 @@ async fn stop_session(
             tracing::warn!(?error, %session_id, tap_name, "failed to tear down stage network");
         }
     }
-    sqlx::query("UPDATE sessions SET status = 'terminated', updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE sessions SET status = $1, updated_at = $2 WHERE id = $3")
+        .bind(session_status)
         .bind(Utc::now())
         .bind(session_id)
         .execute(&state.db)
@@ -1336,9 +1583,49 @@ async fn stop_session(
         .execute(&state.db)
         .await
         .map_err(internal_error)?;
-    push_event(&state.db, session_id, "session", "Session terminated").await?;
+    push_event(&state.db, session_id, "session", event_message).await?;
 
-    Ok(Json(load_session(&state.db, session_id).await?))
+    Ok(())
+}
+
+async fn session_timeout_worker(state: AppState) {
+    let timeout = ChronoDuration::minutes(state.config.session_timeout_minutes.max(1));
+    loop {
+        sleep(Duration::from_secs(60)).await;
+        let cutoff = Utc::now() - timeout;
+        let session_ids = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id
+            FROM sessions
+            WHERE status = 'active'
+              AND updated_at < $1
+            "#,
+        )
+        .bind(cutoff)
+        .fetch_all(&state.db)
+        .await;
+
+        let session_ids = match session_ids {
+            Ok(session_ids) => session_ids,
+            Err(error) => {
+                tracing::warn!(?error, "failed to scan timed out sessions");
+                continue;
+            }
+        };
+
+        for session_id in session_ids {
+            if let Err(error) = dismiss_session(
+                &state,
+                session_id,
+                "Session timed out; stage dismissed",
+                "paused",
+            )
+            .await
+            {
+                tracing::warn!(?error, %session_id, "failed to dismiss timed out session");
+            }
+        }
+    }
 }
 
 async fn connect_stage_tunnel(
@@ -1347,6 +1634,11 @@ async fn connect_stage_tunnel(
     payload: ShimConnectTunnelRequest,
 ) -> Result<ShimTunnelResponse, ApiError> {
     let url = format!("{}/tunnel/openvpn/connect", shim_url.trim_end_matches('/'));
+    tracing::info!(
+        shim_url,
+        tunnel_display_name = %payload.display_name,
+        "requesting stage Shim tunnel connect"
+    );
     let response = http
         .post(url)
         .json(&payload)
@@ -1354,12 +1646,17 @@ async fn connect_stage_tunnel(
         .await
         .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
 
-    if !response.status().is_success() {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("failed to read response body: {error}"));
         return Err(bad_gateway(&format!(
-            "stage Shim rejected tunnel connect: {}",
-            response.status()
+            "stage Shim rejected tunnel connect: {status}; {body}"
         )));
     }
+    tracing::info!(shim_url, %status, "stage Shim tunnel connect accepted");
 
     response
         .json::<ShimTunnelResponse>()
@@ -1423,12 +1720,24 @@ async fn stage_tap_name(db: &PgPool, session_id: Uuid) -> Result<Option<String>,
 async fn wait_for_shim(http: &Client, shim_url: &str) -> Result<(), ApiError> {
     let url = format!("{}/health", shim_url.trim_end_matches('/'));
     let mut last_error = None;
+    tracing::info!(shim_url, "waiting for stage Shim health");
 
-    for _ in 0..120 {
+    for attempt in 1..=120 {
         match http.get(&url).send().await {
-            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if response.status().is_success() => {
+                tracing::info!(shim_url, attempt, "stage Shim became healthy");
+                return Ok(());
+            }
             Ok(response) => last_error = Some(format!("status {}", response.status())),
             Err(error) => last_error = Some(error.to_string()),
+        }
+        if attempt % 20 == 0 {
+            tracing::info!(
+                shim_url,
+                attempt,
+                last_error = ?last_error,
+                "still waiting for stage Shim"
+            );
         }
         sleep(Duration::from_millis(500)).await;
     }
@@ -1477,6 +1786,7 @@ async fn run_agent_command(
         &format!("Command executed: {}", payload.command),
     )
     .await?;
+    touch_session(&state.db, session_id).await?;
 
     Ok(Json(command_response))
 }
@@ -1496,6 +1806,12 @@ async fn run_agent_turn(
     let shim_url = stage_shim_url(&state.db, session_id)
         .await?
         .ok_or_else(|| bad_request("session has no active stage"))?;
+    tracing::info!(
+        %session_id,
+        shim_url,
+        message_len = payload.message.len(),
+        "agent turn requested"
+    );
     let session = load_session(&state.db, session_id).await?;
     let events = recent_events(&state.db, session_id, 20).await?;
 
@@ -1506,6 +1822,7 @@ async fn run_agent_turn(
         &format!("User task: {}", payload.message),
     )
     .await?;
+    touch_session(&state.db, session_id).await?;
 
     let plan = plan_agent_turn(&state, &session, &events, &payload.message).await?;
     push_event(
@@ -1569,6 +1886,12 @@ async fn run_stage_command(
     payload: &AgentCommandRequest,
 ) -> Result<AgentCommandResponse, ApiError> {
     let url = format!("{}/mcp/shell", shim_url.trim_end_matches('/'));
+    tracing::info!(
+        shim_url,
+        command = %payload.command,
+        timeout_seconds = ?payload.timeout_seconds,
+        "sending command to stage Shim"
+    );
     let response = state
         .http
         .post(url)
@@ -1578,11 +1901,16 @@ async fn run_stage_command(
         .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
 
     if !response.status().is_success() {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("failed to read response body: {error}"));
         return Err(bad_gateway(&format!(
-            "stage Shim rejected command: {}",
-            response.status()
+            "stage Shim rejected command: {status}; {body}"
         )));
     }
+    tracing::info!(shim_url, command = %payload.command, "stage Shim command accepted");
 
     response
         .json::<AgentCommandResponse>()
@@ -1689,6 +2017,7 @@ async fn command_llm_plan(
     let command = state.config.llm_command.as_ref().ok_or_else(|| {
         bad_gateway("AEGIS_LLM_COMMAND is required when AEGIS_LLM_PROVIDER=command")
     })?;
+    tracing::info!(command, session_id = %session.id, "planning agent turn via LLM command");
     let request = CommandLlmRequest {
         model_path: state.config.model_path.display().to_string(),
         model: state.config.llm_model.clone(),
@@ -1716,11 +2045,22 @@ async fn command_llm_plan(
         .await
         .map_err(|error| bad_gateway(&format!("failed to wait for LLM command: {error}")))?;
     if !output.status.success() {
+        tracing::warn!(
+            command,
+            status = %output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "LLM command failed"
+        );
         return Err(bad_gateway(&format!(
             "LLM command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
+    tracing::info!(
+        command,
+        stdout_bytes = output.stdout.len(),
+        "LLM command completed"
+    );
 
     let content = String::from_utf8(output.stdout)
         .map_err(|error| bad_gateway(&format!("LLM command returned non-UTF8 output: {error}")))?;
@@ -1783,8 +2123,10 @@ fn agent_user_prompt(session: &Session, events: &[SessionEvent], message: &str) 
         .join("\n");
 
     format!(
-        "Session: {} ({})\n{stage}\n{tunnel}\nRecent events:\n{event_lines}\n\nOperator task:\n{message}",
-        session.name, session.status
+        "Session: {} ({})\ninitial_target_ip={}\n{stage}\n{tunnel}\nRecent events:\n{event_lines}\n\nOperator task:\n{message}",
+        session.name,
+        session.status,
+        session.target_ip.as_deref().unwrap_or("not_set")
     )
 }
 
@@ -1815,6 +2157,18 @@ fn agent_command_rejection_reason(command: &str) -> Option<&'static str> {
     }
 }
 
+fn validate_target_ip(value: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request("target IP address is required"));
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_err() {
+        return Err(bad_request("target IP address is invalid"));
+    }
+
+    Ok(trimmed.to_string())
+}
+
 async fn list_events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1836,6 +2190,79 @@ async fn list_events(
     .map_err(internal_error)?;
 
     Ok(Json(events))
+}
+
+async fn session_ws(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+    Query(auth): Query<WsAuth>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let user = current_user_from_token(&state.db, &auth.token).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+
+    Ok(ws
+        .on_upgrade(move |socket| session_ws_loop(socket, state, session_id))
+        .into_response())
+}
+
+async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uuid) {
+    tracing::info!(%session_id, "session websocket connected");
+
+    loop {
+        let payload = async {
+            let session = load_session(&state.db, session_id).await?;
+            let events = recent_events(&state.db, session_id, 100).await?;
+            Ok::<_, ApiError>(SessionRealtimeSnapshot {
+                kind: "snapshot",
+                session,
+                events,
+                server_time: Utc::now(),
+            })
+        }
+        .await;
+
+        match payload {
+            Ok(snapshot) => {
+                let text = match serde_json::to_string(&snapshot) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        tracing::warn!(?error, %session_id, "failed to encode websocket snapshot");
+                        break;
+                    }
+                };
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                let text = serde_json::json!({
+                    "kind": "error",
+                    "error": api_error_message(&error),
+                    "server_time": Utc::now(),
+                })
+                .to_string();
+                let _ = socket.send(Message::Text(text.into())).await;
+                break;
+            }
+        }
+
+        tokio::select! {
+            _ = sleep(Duration::from_secs(1)) => {}
+            message = socket.next() => {
+                match message {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        tracing::warn!(?error, %session_id, "session websocket read failed");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::info!(%session_id, "session websocket disconnected");
 }
 
 async fn recent_events(
@@ -2006,7 +2433,7 @@ async fn admin_terminate_stage(
 async fn load_sessions(db: &PgPool) -> Result<Vec<Session>, ApiError> {
     let rows = sqlx::query_as::<_, SessionRow>(
         r#"
-        SELECT id, owner_id, name, status, created_at, updated_at
+        SELECT id, owner_id, name, target_ip, status, created_at, updated_at
         FROM sessions
         ORDER BY created_at DESC
         "#,
@@ -2029,7 +2456,7 @@ async fn load_sessions_for_user(db: &PgPool, user: &User) -> Result<Vec<Session>
 
     let rows = sqlx::query_as::<_, SessionRow>(
         r#"
-        SELECT id, owner_id, name, status, created_at, updated_at
+        SELECT id, owner_id, name, target_ip, status, created_at, updated_at
         FROM sessions
         WHERE owner_id = $1
         ORDER BY created_at DESC
@@ -2050,7 +2477,7 @@ async fn load_sessions_for_user(db: &PgPool, user: &User) -> Result<Vec<Session>
 async fn load_session(db: &PgPool, session_id: Uuid) -> Result<Session, ApiError> {
     let row = sqlx::query_as::<_, SessionRow>(
         r#"
-        SELECT id, owner_id, name, status, created_at, updated_at
+        SELECT id, owner_id, name, target_ip, status, created_at, updated_at
         FROM sessions
         WHERE id = $1
         "#,
@@ -2092,6 +2519,7 @@ async fn hydrate_session(db: &PgPool, row: SessionRow) -> Result<Session, ApiErr
         id: row.id,
         owner_id: row.owner_id,
         name: row.name,
+        target_ip: row.target_ip,
         status: row.status,
         tunnel,
         stage,
@@ -2142,6 +2570,10 @@ async fn current_user(db: &PgPool, headers: &HeaderMap) -> Result<User, ApiError
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| unauthorized("missing bearer token"))?;
+    current_user_from_token(db, token).await
+}
+
+async fn current_user_from_token(db: &PgPool, token: &str) -> Result<User, ApiError> {
     let token_digest = token_hash(token);
     let user = sqlx::query_as::<_, User>(
         r#"
@@ -2195,6 +2627,17 @@ async fn push_event(
     Ok(())
 }
 
+async fn touch_session(db: &PgPool, session_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("UPDATE sessions SET updated_at = $1 WHERE id = $2")
+        .bind(Utc::now())
+        .bind(session_id)
+        .execute(db)
+        .await
+        .map_err(internal_error)?;
+
+    Ok(())
+}
+
 fn bad_request(message: &str) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
@@ -2223,12 +2666,17 @@ fn forbidden(message: &str) -> ApiError {
 }
 
 fn bad_gateway(message: &str) -> ApiError {
+    tracing::warn!(error = message, "bad gateway response");
     (
         StatusCode::BAD_GATEWAY,
         Json(ErrorResponse {
             error: message.to_string(),
         }),
     )
+}
+
+fn api_error_message(error: &ApiError) -> &str {
+    &error.1.0.error
 }
 
 fn not_found(message: &str) -> ApiError {

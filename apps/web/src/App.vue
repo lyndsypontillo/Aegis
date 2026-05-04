@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 
-type SessionStatus = 'created' | 'starting' | 'active' | 'completed' | 'failed' | 'terminated';
+type SessionStatus = 'created' | 'starting' | 'active' | 'paused' | 'completed' | 'failed' | 'terminated';
 
 interface Session {
   id: string;
   name: string;
+  target_ip: string | null;
   status: SessionStatus;
   created_at: string;
   updated_at: string;
@@ -34,6 +35,13 @@ interface SessionEvent {
   created_at: string;
 }
 
+interface SessionRealtimeSnapshot {
+  kind: 'snapshot';
+  session: Session;
+  events: SessionEvent[];
+  server_time: string;
+}
+
 interface User {
   id: string;
   email: string;
@@ -53,20 +61,6 @@ interface AdminStage {
   guest_ip: string | null;
 }
 
-const apiBase = '';
-const email = ref('');
-const password = ref('');
-const token = ref(localStorage.getItem('aegis_token'));
-const currentUser = ref<User | null>(JSON.parse(localStorage.getItem('aegis_user') ?? 'null'));
-const viewMode = ref<'customer' | 'admin'>('customer');
-const sessionName = ref('External assessment');
-const tunnelName = ref('Customer OpenVPN');
-const tunnelProfile = ref('client\nremote vpn.example.com 1194\nproto udp\n');
-const agentMessage = ref('Check the stage tunnel status and summarize what network context is available.');
-const command = ref('id && ip route');
-const newAdminEmail = ref('analyst@example.com');
-const newAdminRole = ref<'admin' | 'customer'>('customer');
-const newAdminPassword = ref('');
 interface CommandResult {
   accepted?: boolean;
   exit_code: number | null;
@@ -85,18 +79,46 @@ interface AgentTurnResult {
   }>;
 }
 
-const commandResult = ref<CommandResult | null>(null);
-const agentResult = ref<AgentTurnResult | null>(null);
+type ChatMessage =
+  | { id: string; role: 'user'; content: string; createdAt: string }
+  | { id: string; role: 'assistant'; content: string; createdAt: string; commands?: AgentTurnResult['commands'] }
+  | { id: string; role: 'system'; content: string; createdAt: string };
+
+const apiBase = '';
+const email = ref('');
+const password = ref('');
+const token = ref(localStorage.getItem('aegis_token'));
+const currentUser = ref<User | null>(JSON.parse(localStorage.getItem('aegis_user') ?? 'null'));
+const viewMode = ref<'customer' | 'admin'>('customer');
+const sessionName = ref('External assessment');
+const targetIp = ref('');
+const tunnelFileName = ref('');
+const tunnelProfile = ref('');
+const composer = ref('');
+const newAdminEmail = ref('analyst@example.com');
+const newAdminRole = ref<'admin' | 'customer'>('customer');
+const newAdminPassword = ref('');
 const sessions = ref<Session[]>([]);
 const adminStages = ref<AdminStage[]>([]);
 const adminUsers = ref<User[]>([]);
 const selectedSessionId = ref<string | null>(null);
 const events = ref<SessionEvent[]>([]);
+const messages = ref<ChatMessage[]>([]);
 const error = ref<string | null>(null);
 const loading = ref(false);
+const provisioning = ref(false);
+const runningAgent = ref(false);
+const chatScroll = ref<HTMLElement | null>(null);
+const sessionSocket = ref<WebSocket | null>(null);
+const sessionSocketSessionId = ref<string | null>(null);
+const pendingInitialAssessmentSessionId = ref<string | null>(null);
+let sessionSocketReconnect: number | undefined;
 
 const selectedSession = computed(() => sessions.value.find((session) => session.id === selectedSessionId.value) ?? null);
 const isAdmin = computed(() => currentUser.value?.role === 'admin');
+const activeChatSession = computed(() => selectedSession.value?.status === 'active' && selectedSession.value?.stage?.status !== 'destroyed');
+const pausedChatSession = computed(() => selectedSession.value?.status === 'paused');
+const canCreateAssessment = computed(() => sessionName.value.trim() && targetIp.value.trim() && tunnelProfile.value.trim());
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
@@ -118,6 +140,104 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return response.json() as Promise<T>;
+}
+
+function upsertSession(updated: Session) {
+  const index = sessions.value.findIndex((session) => session.id === updated.id);
+  if (index === -1) {
+    sessions.value = [updated, ...sessions.value];
+    return;
+  }
+  sessions.value[index] = updated;
+}
+
+function sessionWebSocketUrl(sessionId: string) {
+  const base = apiBase ? new URL(apiBase, window.location.href) : new URL(window.location.href);
+  base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  base.pathname = `/api/sessions/${sessionId}/ws`;
+  base.search = `token=${encodeURIComponent(token.value ?? '')}`;
+  return base.toString();
+}
+
+function disconnectSessionSocket() {
+  if (sessionSocketReconnect !== undefined) {
+    window.clearTimeout(sessionSocketReconnect);
+    sessionSocketReconnect = undefined;
+  }
+  sessionSocket.value?.close();
+  sessionSocket.value = null;
+  sessionSocketSessionId.value = null;
+}
+
+function connectSessionSocket(sessionId: string) {
+  if (!token.value) return;
+  if (
+    sessionSocket.value &&
+    sessionSocketSessionId.value === sessionId &&
+    (sessionSocket.value.readyState === WebSocket.CONNECTING ||
+      sessionSocket.value.readyState === WebSocket.OPEN)
+  ) {
+    return;
+  }
+
+  disconnectSessionSocket();
+  const socket = new WebSocket(sessionWebSocketUrl(sessionId));
+  sessionSocket.value = socket;
+  sessionSocketSessionId.value = sessionId;
+
+  socket.onmessage = (event) => {
+    try {
+      const snapshot = JSON.parse(event.data) as SessionRealtimeSnapshot | { kind: 'error'; error: string };
+      if (snapshot.kind === 'error') {
+        error.value = snapshot.error;
+        return;
+      }
+      void applySessionSnapshot(snapshot);
+    } catch {
+      error.value = 'Received an invalid session update';
+    }
+  };
+
+  socket.onclose = () => {
+    if (sessionSocket.value !== socket) return;
+    sessionSocket.value = null;
+    sessionSocketSessionId.value = null;
+    if (token.value && selectedSessionId.value === sessionId) {
+      sessionSocketReconnect = window.setTimeout(() => connectSessionSocket(sessionId), 1500);
+    }
+  };
+}
+
+async function applySessionSnapshot(snapshot: SessionRealtimeSnapshot) {
+  upsertSession(snapshot.session);
+  if (selectedSessionId.value === snapshot.session.id) {
+    events.value = snapshot.events;
+  }
+
+  if (pendingInitialAssessmentSessionId.value !== snapshot.session.id) {
+    return;
+  }
+
+  if (snapshot.session.status === 'active') {
+    pendingInitialAssessmentSessionId.value = null;
+    provisioning.value = false;
+    addSystemMessage('Stage is ready. Starting initial assessment.');
+    await sendAgentMessage(initialAssessmentPrompt(), false);
+    return;
+  }
+
+  if (matchesTerminalStartupStatus(snapshot.session.status)) {
+    const failure = [...snapshot.events]
+      .reverse()
+      .find((event) => event.kind === 'stage' && event.message.toLowerCase().includes('failed'));
+    pendingInitialAssessmentSessionId.value = null;
+    provisioning.value = false;
+    error.value = failure?.message ?? `Stage startup ended with status: ${snapshot.session.status}`;
+  }
+}
+
+function matchesTerminalStartupStatus(status: SessionStatus) {
+  return ['failed', 'terminated', 'paused', 'completed'].includes(status);
 }
 
 async function refreshSessions() {
@@ -165,17 +285,15 @@ async function login() {
     });
     token.value = response.token;
     currentUser.value = response.user;
+    viewMode.value = 'customer';
     localStorage.setItem('aegis_token', response.token);
     localStorage.setItem('aegis_user', JSON.stringify(response.user));
     await refreshSessions();
-    if (response.user.role === 'admin') {
-      viewMode.value = 'admin';
-      await refreshAdmin();
-    }
   });
 }
 
 function logout() {
+  disconnectSessionSocket();
   token.value = null;
   currentUser.value = null;
   sessions.value = [];
@@ -183,76 +301,159 @@ function logout() {
   adminUsers.value = [];
   selectedSessionId.value = null;
   events.value = [];
+  messages.value = [];
+  pendingInitialAssessmentSessionId.value = null;
+  provisioning.value = false;
   localStorage.removeItem('aegis_token');
   localStorage.removeItem('aegis_user');
 }
 
-async function createSession() {
-  await run(async () => {
-    const session = await request<Session>('/api/sessions', {
-      method: 'POST',
-      body: JSON.stringify({ name: sessionName.value }),
-    });
-    selectedSessionId.value = session.id;
-    await refreshSessions();
-  });
+function newAssessment() {
+  disconnectSessionSocket();
+  selectedSessionId.value = null;
+  events.value = [];
+  messages.value = [];
+  pendingInitialAssessmentSessionId.value = null;
+  provisioning.value = false;
+  error.value = null;
 }
 
-async function uploadTunnel() {
-  if (!selectedSessionId.value) return;
-  await run(async () => {
-    await request(`/api/sessions/${selectedSessionId.value}/tunnel/openvpn`, {
+async function handleTunnelFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+
+  tunnelFileName.value = file.name;
+  tunnelProfile.value = await file.text();
+}
+
+async function startAssessment() {
+  if (!canCreateAssessment.value) return;
+
+  provisioning.value = true;
+  error.value = null;
+  messages.value = [];
+  try {
+    const session = await request<Session>('/api/sessions', {
       method: 'POST',
       body: JSON.stringify({
-        display_name: tunnelName.value,
+        name: sessionName.value,
+        target_ip: targetIp.value,
+      }),
+    });
+    selectedSessionId.value = session.id;
+    upsertSession(session);
+    await request(`/api/sessions/${session.id}/tunnel/openvpn`, {
+      method: 'POST',
+      body: JSON.stringify({
+        display_name: tunnelFileName.value || 'OpenVPN profile',
         openvpn_profile: tunnelProfile.value,
       }),
     });
     await refreshSessions();
-  });
+    connectSessionSocket(session.id);
+    pendingInitialAssessmentSessionId.value = session.id;
+    addSystemMessage('Stage is being prepared and the VPN tunnel is connecting.');
+    upsertSession(await request<Session>(`/api/sessions/${session.id}/start`, { method: 'POST' }));
+    await refreshSessions();
+  } catch (caught) {
+    pendingInitialAssessmentSessionId.value = null;
+    provisioning.value = false;
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+    await refreshSessions().catch(() => undefined);
+  }
 }
 
-async function startSession() {
-  if (!selectedSessionId.value) return;
-  await run(async () => {
-    await request(`/api/sessions/${selectedSessionId.value}/start`, { method: 'POST' });
-    await refreshSessions();
-  });
+function initialAssessmentPrompt() {
+  const target = selectedSession.value?.target_ip ?? targetIp.value;
+  return `Run an initial, read-only assessment for ${target}. Verify tunnel routing, identify the local stage context, and perform safe discovery against only this target. Summarize findings, uncertainty, and next recommended checks.`;
 }
 
 async function stopSession() {
   if (!selectedSessionId.value) return;
   await run(async () => {
+    addSystemMessage('Pause requested. Dismissing the stage.');
     await request(`/api/sessions/${selectedSessionId.value}/stop`, { method: 'POST' });
     await refreshSessions();
+    addSystemMessage('Stage paused. Resume it to respawn a blank slate VM.');
   });
 }
 
-async function runCommand() {
+async function resumeSession() {
   if (!selectedSessionId.value) return;
-  await run(async () => {
-    commandResult.value = await request<CommandResult>(`/api/sessions/${selectedSessionId.value}/agent/commands`, {
-      method: 'POST',
-      body: JSON.stringify({
-        command: command.value,
-        timeout_seconds: 30,
-      }),
-    });
-    await refreshEvents();
-  });
+  loading.value = true;
+  provisioning.value = true;
+  error.value = null;
+  const sessionId = selectedSessionId.value;
+  try {
+    pendingInitialAssessmentSessionId.value = sessionId;
+    connectSessionSocket(sessionId);
+    addSystemMessage('Resuming the stage with a fresh VM.');
+    upsertSession(await request<Session>(`/api/sessions/${sessionId}/resume`, { method: 'POST' }));
+    await refreshSessions();
+  } catch (caught) {
+    pendingInitialAssessmentSessionId.value = null;
+    provisioning.value = false;
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+  } finally {
+    loading.value = false;
+  }
 }
 
-async function runAgentTurn() {
+async function sendComposer() {
+  const content = composer.value.trim();
+  if (!content) return;
+  composer.value = '';
+  await sendAgentMessage(content, true);
+}
+
+async function sendAgentMessage(content: string, includeUserMessage: boolean) {
   if (!selectedSessionId.value) return;
-  await run(async () => {
-    agentResult.value = await request<AgentTurnResult>(`/api/sessions/${selectedSessionId.value}/agent/messages`, {
+
+  error.value = null;
+  runningAgent.value = true;
+  if (includeUserMessage) {
+    messages.value.push({ id: crypto.randomUUID(), role: 'user', content, createdAt: new Date().toISOString() });
+  }
+  await scrollChat();
+
+  try {
+    const result = await request<AgentTurnResult>(`/api/sessions/${selectedSessionId.value}/agent/messages`, {
       method: 'POST',
-      body: JSON.stringify({
-        message: agentMessage.value,
-      }),
+      body: JSON.stringify({ message: content }),
+    });
+    messages.value.push({
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      content: result.answer,
+      commands: result.commands,
+      createdAt: new Date().toISOString(),
     });
     await refreshEvents();
-  });
+    await scrollChat();
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+  } finally {
+    runningAgent.value = false;
+  }
+}
+
+function addSystemMessage(content: string) {
+  messages.value.push({ id: crypto.randomUUID(), role: 'system', content, createdAt: new Date().toISOString() });
+}
+
+async function scrollChat() {
+  await nextTick();
+  if (chatScroll.value) {
+    chatScroll.value.scrollTop = chatScroll.value.scrollHeight;
+  }
+}
+
+async function selectSession(sessionId: string) {
+  selectedSessionId.value = sessionId;
+  messages.value = [];
+  connectSessionSocket(sessionId);
+  await refreshEvents();
 }
 
 async function createAdminUser() {
@@ -280,7 +481,14 @@ async function terminateAdminStage(stageId: string) {
 onMounted(async () => {
   if (token.value) {
     await refreshSessions().catch(() => logout());
+    if (selectedSessionId.value) {
+      connectSessionSocket(selectedSessionId.value);
+    }
   }
+});
+
+onBeforeUnmount(() => {
+  disconnectSessionSocket();
 });
 </script>
 
@@ -305,169 +513,134 @@ onMounted(async () => {
     </section>
   </main>
 
-  <main v-else class="shell">
+  <main v-else class="app-shell">
     <aside class="sidebar">
-      <div>
+      <div class="brand">
         <p class="eyebrow">Project Aegis</p>
-        <h1>Security Agent Console</h1>
+        <h1>Assessments</h1>
       </div>
 
-      <div class="operator">
-        <span>{{ currentUser.email }}</span>
-        <strong>{{ currentUser.role }}</strong>
-      </div>
-      <button class="secondary" :disabled="loading" @click="logout">Log out</button>
+      <button class="new-chat" :disabled="provisioning" @click="newAssessment">New assessment</button>
 
-      <div v-if="isAdmin" class="mode-switch">
-        <button :class="{ secondary: viewMode !== 'customer' }" @click="viewMode = 'customer'">Console</button>
-        <button :class="{ secondary: viewMode !== 'admin' }" @click="viewMode = 'admin'; refreshAdmin()">Admin</button>
-      </div>
+      <nav class="session-list">
+        <button
+          v-for="session in sessions"
+          :key="session.id"
+          class="session-item"
+          :class="{ active: session.id === selectedSessionId }"
+          @click="selectSession(session.id)"
+        >
+          <span>{{ session.name }}</span>
+          <small>{{ session.status }}</small>
+        </button>
+      </nav>
 
-      <section>
-        <h2>Sessions</h2>
-        <div class="session-list">
-          <button
-            v-for="session in sessions"
-            :key="session.id"
-            class="session-item"
-            :class="{ active: session.id === selectedSessionId }"
-            @click="selectedSessionId = session.id; refreshEvents()"
-          >
-            <span>{{ session.name }}</span>
-            <strong>{{ session.status }}</strong>
-          </button>
+      <div class="sidebar-footer">
+        <div class="operator">
+          <span>{{ currentUser.email }}</span>
+          <strong>{{ currentUser.role }}</strong>
         </div>
-      </section>
+        <div v-if="isAdmin" class="mode-switch">
+          <button :class="{ secondary: viewMode !== 'customer' }" @click="viewMode = 'customer'">Chat</button>
+          <button :class="{ secondary: viewMode !== 'admin' }" @click="viewMode = 'admin'; refreshAdmin()">Admin</button>
+        </div>
+        <button class="secondary" :disabled="loading" @click="logout">Log out</button>
+      </div>
     </aside>
 
-    <section v-if="viewMode === 'customer'" class="workspace">
-      <header class="topbar">
+    <section v-if="viewMode === 'customer'" class="chat-workspace">
+      <header class="chat-header">
         <div>
-          <p class="eyebrow">Customer Assessment</p>
-          <h2>{{ selectedSession?.name ?? 'No session selected' }}</h2>
+          <p class="eyebrow">{{ selectedSession?.target_ip ?? 'Customer tunnel' }}</p>
+          <h2>{{ selectedSession?.name ?? 'New assessment' }}</h2>
         </div>
-        <div class="actions">
-          <button :disabled="loading || !selectedSession" @click="startSession">Start</button>
-          <button class="danger" :disabled="loading || !selectedSession" @click="stopSession">Terminate</button>
-        </div>
+        <button v-if="activeChatSession" class="danger" :disabled="loading || provisioning" @click="stopSession">Pause</button>
+        <button v-else-if="pausedChatSession" :disabled="loading || provisioning" @click="resumeSession">Resume</button>
       </header>
 
-      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="error" class="error inline-error">{{ error }}</p>
 
-      <div class="grid">
-        <section class="panel">
-          <h3>Create Session</h3>
+      <section v-if="!selectedSession && !provisioning" class="start-screen">
+        <form class="assessment-form" @submit.prevent="startAssessment">
+          <h2>Start a security assessment</h2>
           <label>
-            Name
-            <input v-model="sessionName" />
-          </label>
-          <button :disabled="loading" @click="createSession">Create</button>
-        </section>
-
-        <section class="panel">
-          <h3>Connection Tunnel</h3>
-          <label>
-            Display name
-            <input v-model="tunnelName" />
+            Session name
+            <input v-model="sessionName" placeholder="External assessment" />
           </label>
           <label>
-            OpenVPN profile
-            <textarea v-model="tunnelProfile" rows="6" />
+            Initial target IP
+            <input v-model="targetIp" inputmode="decimal" placeholder="10.8.0.25" />
           </label>
-          <button :disabled="loading || !selectedSession" @click="uploadTunnel">Upload OpenVPN</button>
-        </section>
-
-        <section class="panel">
-          <h3>Stage</h3>
-          <dl v-if="selectedSession">
-            <div>
-              <dt>Session</dt>
-              <dd>{{ selectedSession.status }}</dd>
-            </div>
-            <div>
-              <dt>Tunnel</dt>
-              <dd>{{ selectedSession.tunnel?.status ?? 'not uploaded' }}</dd>
-            </div>
-            <div>
-              <dt>Stage</dt>
-              <dd>{{ selectedSession.stage?.status ?? 'not provisioned' }}</dd>
-            </div>
-            <div>
-              <dt>Shim</dt>
-              <dd>{{ selectedSession.stage?.shim_url ?? 'unavailable' }}</dd>
-            </div>
-            <div>
-              <dt>Slot</dt>
-              <dd>{{ selectedSession.stage?.stage_slot ?? 'unassigned' }}</dd>
-            </div>
-            <div>
-              <dt>TAP</dt>
-              <dd>{{ selectedSession.stage?.tap_name ?? 'unassigned' }}</dd>
-            </div>
-          </dl>
-        </section>
-
-        <section class="panel agent">
-          <h3>AI Agent</h3>
           <label>
-            Task
-            <textarea v-model="agentMessage" rows="4" />
+            OpenVPN config
+            <input type="file" accept=".ovpn,.conf,.txt" @change="handleTunnelFile" />
           </label>
-          <button :disabled="loading || !selectedSession?.stage" @click="runAgentTurn">Run Agent</button>
-          <div v-if="agentResult" class="agent-result">
-            <p>{{ agentResult.answer }}</p>
-            <ol>
-              <li v-for="item in agentResult.commands" :key="item.command">
-                <strong>{{ item.purpose }}</strong>
-                <code>{{ item.command }}</code>
-                <span v-if="item.skipped">{{ item.skip_reason }}</span>
-                <pre v-else>{{ item.result?.stdout || item.result?.stderr || 'no output' }}</pre>
-              </li>
-            </ol>
-          </div>
-        </section>
+          <div v-if="tunnelFileName" class="file-chip">{{ tunnelFileName }}</div>
+          <button :disabled="!canCreateAssessment">Create session</button>
+        </form>
+      </section>
 
-        <section class="panel command">
-          <h3>Agent Command</h3>
-          <label>
-            Command
-            <textarea v-model="command" rows="4" />
-          </label>
-          <button :disabled="loading || !selectedSession?.stage" @click="runCommand">Run In Stage</button>
-          <div v-if="commandResult" class="terminal">
-            <p>exit {{ commandResult.exit_code ?? 'unknown' }}</p>
-            <pre>{{ commandResult.stdout }}</pre>
-            <pre v-if="commandResult.stderr">{{ commandResult.stderr }}</pre>
-          </div>
-        </section>
+      <section v-else-if="provisioning" class="provisioning">
+        <div class="spinner" />
+        <h2>Preparing isolated Kali stage</h2>
+        <p>Starting the VM, connecting the OpenVPN tunnel, and handing the stage to the agent.</p>
+      </section>
 
-        <section class="panel activity">
-          <h3>Activity</h3>
-          <ol>
-            <li v-for="event in events" :key="event.id">
-              <time>{{ new Date(event.created_at).toLocaleTimeString() }}</time>
-              <span>{{ event.kind }}</span>
-              <p>{{ event.message }}</p>
-            </li>
-          </ol>
-        </section>
-      </div>
+      <section v-else class="conversation">
+        <div ref="chatScroll" class="messages">
+          <article v-if="messages.length === 0" class="empty-chat">
+            <h2>{{ selectedSession?.status === 'active' ? 'Ready for assessment' : 'Assessment paused' }}</h2>
+            <p>{{ selectedSession?.status === 'active' ? 'Ask Aegis what to verify next.' : 'This stage has been dismissed.' }}</p>
+          </article>
+
+          <article v-for="message in messages" :key="message.id" class="message" :class="message.role">
+            <div class="message-body">
+              <p>{{ message.content }}</p>
+              <div v-if="message.role === 'assistant' && message.commands?.length" class="command-stack">
+                <details v-for="item in message.commands" :key="item.command">
+                  <summary>{{ item.purpose }}</summary>
+                  <code>{{ item.command }}</code>
+                  <pre v-if="item.skipped">{{ item.skip_reason }}</pre>
+                  <pre v-else>{{ item.result?.stdout || item.result?.stderr || 'no output' }}</pre>
+                </details>
+              </div>
+            </div>
+          </article>
+
+          <article v-if="runningAgent" class="message assistant">
+            <div class="message-body typing">
+              <span />
+              <span />
+              <span />
+            </div>
+          </article>
+        </div>
+
+        <form class="composer" @submit.prevent="sendComposer">
+          <textarea
+            v-model="composer"
+            :disabled="!activeChatSession || runningAgent"
+            rows="1"
+            placeholder="Ask Aegis what to check next"
+            @keydown.enter.exact.prevent="sendComposer"
+          />
+          <button :disabled="!activeChatSession || runningAgent || !composer.trim()">Send</button>
+        </form>
+      </section>
     </section>
 
-    <section v-else class="workspace">
-      <header class="topbar">
+    <section v-else class="admin-workspace">
+      <header class="chat-header">
         <div>
           <p class="eyebrow">Administration</p>
           <h2>Operations Overview</h2>
         </div>
-        <div class="actions">
-          <button :disabled="loading" @click="refreshAdmin">Refresh</button>
-        </div>
+        <button :disabled="loading" @click="refreshAdmin">Refresh</button>
       </header>
 
-      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="error" class="error inline-error">{{ error }}</p>
 
-      <div class="grid admin-grid">
+      <div class="admin-grid">
         <section class="panel admin-wide">
           <h3>Stages</h3>
           <div class="table">
@@ -496,15 +669,15 @@ onMounted(async () => {
             <div class="table-row table-head">
               <span>Name</span>
               <span>Status</span>
+              <span>Target</span>
               <span>Tunnel</span>
-              <span>Stage</span>
               <span>Updated</span>
             </div>
             <div v-for="session in sessions" :key="session.id" class="table-row">
               <span>{{ session.name }}</span>
               <span>{{ session.status }}</span>
+              <span>{{ session.target_ip ?? 'n/a' }}</span>
               <span>{{ session.tunnel?.status ?? 'none' }}</span>
-              <span>{{ session.stage?.status ?? 'none' }}</span>
               <span>{{ new Date(session.updated_at).toLocaleString() }}</span>
             </div>
           </div>

@@ -3,12 +3,17 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     thread,
 };
 
 use anyhow::{Context, bail};
+use caps::{CapSet, Capability};
 use serde::{Deserialize, Serialize};
+use signal_hook::{
+    consts::signal::{SIGHUP, SIGINT, SIGTERM},
+    iterator::Signals,
+};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +51,15 @@ fn main() -> anyhow::Result<()> {
     let socket_path = PathBuf::from(
         env::var("AEGIS_NETD_SOCKET").unwrap_or_else(|_| "/tmp/aegis-netd.sock".to_string()),
     );
+    prepare_child_capabilities()?;
+    if env::args().any(|arg| arg == "--cleanup-all") {
+        cleanup_all()?;
+        return Ok(());
+    }
+    install_signal_cleanup(socket_path.clone())?;
+    if let Err(error) = cleanup_all() {
+        tracing::warn!(?error, "startup cleanup failed");
+    }
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -72,14 +86,76 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn install_signal_cleanup(socket_path: PathBuf) -> anyhow::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            tracing::info!(
+                signal,
+                "aegis-netd shutting down; cleaning stage networking"
+            );
+            if let Err(error) = cleanup_all() {
+                tracing::warn!(?error, "shutdown cleanup failed");
+            }
+            let _ = fs::remove_file(&socket_path);
+            std::process::exit(0);
+        }
+    });
+    Ok(())
+}
+
+fn prepare_child_capabilities() -> anyhow::Result<()> {
+    let required = [
+        Capability::CAP_NET_ADMIN,
+        Capability::CAP_NET_RAW,
+        Capability::CAP_SETPCAP,
+    ];
+
+    let current =
+        caps::read(None, CapSet::Permitted).context("failed to read permitted capabilities")?;
+    let missing: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|cap| !current.contains(cap))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "aegis-netd is missing required capabilities; run scripts/install-netd-helper.sh again"
+        );
+    }
+
+    let mut inheritable =
+        caps::read(None, CapSet::Inheritable).context("failed to read inheritable capabilities")?;
+    for cap in required {
+        inheritable.insert(cap);
+    }
+    caps::set(None, CapSet::Inheritable, &inheritable)
+        .context("failed to update inheritable capabilities")?;
+
+    for cap in [Capability::CAP_NET_ADMIN, Capability::CAP_NET_RAW] {
+        if !caps::has_cap(None, CapSet::Ambient, cap)
+            .context("failed to read ambient capabilities")?
+        {
+            caps::raise(None, CapSet::Ambient, cap)
+                .context("failed to raise ambient capability")?;
+        }
+    }
+
+    Ok(())
+}
+
 fn handle_client(stream: std::os::unix::net::UnixStream) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let request: NetdRequest = serde_json::from_str(&line)?;
+    tracing::info!(?request, "netd request received");
 
     let response = match handle_request(request) {
-        Ok(message) => NetdResponse { ok: true, message },
+        Ok(message) => {
+            tracing::info!(message = %message, "netd request completed");
+            NetdResponse { ok: true, message }
+        }
         Err(error) => NetdResponse {
             ok: false,
             message: error.to_string(),
@@ -113,6 +189,16 @@ fn handle_request(request: NetdRequest) -> anyhow::Result<String> {
 }
 
 fn setup_stage(stage: &StageNetworkRequest) -> anyhow::Result<()> {
+    tracing::info!(
+        slot = stage.slot,
+        tap_name = %stage.tap_name,
+        host_cidr = %stage.host_cidr,
+        guest_ip = %stage.guest_ip,
+        vpn_remote_host = ?stage.vpn_remote_host,
+        vpn_remote_port = ?stage.vpn_remote_port,
+        vpn_remote_proto = ?stage.vpn_remote_proto,
+        "setting up stage network"
+    );
     ensure_tap(&stage.tap_name)?;
     run("ip", &["addr", "flush", "dev", &stage.tap_name])?;
     run(
@@ -121,12 +207,14 @@ fn setup_stage(stage: &StageNetworkRequest) -> anyhow::Result<()> {
     )?;
     run("ip", &["link", "set", &stage.tap_name, "up"])?;
     install_stage_firewall(stage)?;
+    tracing::info!(slot = stage.slot, tap_name = %stage.tap_name, "stage network ready");
     Ok(())
 }
 
 fn ensure_tap(tap_name: &str) -> anyhow::Result<()> {
     if Command::new("ip")
         .args(["link", "show", tap_name])
+        .stderr(Stdio::null())
         .status()
         .context("failed to inspect TAP")?
         .success()
@@ -139,6 +227,7 @@ fn ensure_tap(tap_name: &str) -> anyhow::Result<()> {
             .or_else(|_| env::var("USER"))
             .unwrap_or_else(|_| "root".to_string())
     });
+    tracing::info!(tap_name, owner, "creating TAP");
     run(
         "ip",
         &[
@@ -148,28 +237,35 @@ fn ensure_tap(tap_name: &str) -> anyhow::Result<()> {
 }
 
 fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
-    if Command::new("nft").arg("--version").status().is_err() {
+    if Command::new("nft")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
         tracing::warn!("nft not available; skipping stage firewall scaffolding");
         return Ok(());
     }
 
     let table = "aegis";
     let chain = format!("stage_{}", stage.slot);
-    let _ = Command::new("nft")
-        .args(["add", "table", "inet", table])
-        .status();
-    let _ = Command::new("nft")
-        .args(["delete", "chain", "inet", table, &chain])
-        .status();
-    let _ = Command::new("nft")
-        .args([
+    tracing::info!(slot = stage.slot, chain, "installing stage firewall");
+    if !nft_exists(["list", "table", "inet", table])? {
+        run("nft", &["add", "table", "inet", table])?;
+    }
+    delete_stage_chain_if_present(&stage.slot.to_string())?;
+    run(
+        "nft",
+        &[
             "add", "chain", "inet", table, &chain, "{", "type", "filter", "hook", "forward",
             "priority", "0", ";", "policy", "accept", ";", "}",
-        ])
-        .status();
+        ],
+    )?;
 
-    let _ = Command::new("nft")
-        .args([
+    run(
+        "nft",
+        &[
             "add",
             "rule",
             "inet",
@@ -182,8 +278,8 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
             "state",
             "established,related",
             "accept",
-        ])
-        .status();
+        ],
+    )?;
 
     if let (Some(host), Some(port), Some(proto)) = (
         stage.vpn_remote_host.as_deref(),
@@ -195,8 +291,9 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
             && port.chars().all(|ch| ch.is_ascii_digit())
         {
             let nft_proto = if proto == "udp" { "udp" } else { "tcp" };
-            let _ = Command::new("nft")
-                .args([
+            run(
+                "nft",
+                &[
                     "add",
                     "rule",
                     "inet",
@@ -212,10 +309,11 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
                     "dport",
                     port,
                     "accept",
-                ])
-                .status();
-            let _ = Command::new("nft")
-                .args([
+                ],
+            )?;
+            run(
+                "nft",
+                &[
                     "add",
                     "rule",
                     "inet",
@@ -226,16 +324,17 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
                     &stage.guest_ip,
                     "counter",
                     "drop",
-                ])
-                .status();
+                ],
+            )?;
             return Ok(());
         }
     }
 
     // Hostname OpenVPN remotes need a resolver-backed allowlist update before we
     // can safely drop other guest forwarding traffic without blocking VPN connect.
-    let _ = Command::new("nft")
-        .args([
+    run(
+        "nft",
+        &[
             "add",
             "rule",
             "inet",
@@ -245,31 +344,63 @@ fn install_stage_firewall(stage: &StageNetworkRequest) -> anyhow::Result<()> {
             "saddr",
             &stage.guest_ip,
             "counter",
-        ])
-        .status();
+        ],
+    )?;
     Ok(())
 }
 
 fn teardown_tap(tap_name: &str) -> anyhow::Result<()> {
     if let Some(slot) = tap_name.strip_prefix("ag") {
         if slot.chars().all(|ch| ch.is_ascii_digit()) {
-            let chain = format!("stage_{slot}");
-            let _ = Command::new("nft")
-                .args(["delete", "chain", "inet", "aegis", &chain])
-                .status();
+            delete_stage_chain_if_present(slot)?;
         }
     }
     if Command::new("ip")
         .args(["link", "show", tap_name])
+        .stderr(Stdio::null())
         .status()?
         .success()
     {
-        run("ip", &["link", "delete", tap_name])?;
+        delete_tap(tap_name)?;
+    } else {
+        tracing::info!(tap_name, "TAP already absent");
     }
     Ok(())
 }
 
+fn delete_tap(tap_name: &str) -> anyhow::Result<()> {
+    let output = Command::new("ip")
+        .args(["link", "delete", tap_name])
+        .output()
+        .context("failed to delete TAP")?;
+    if output.status.success() {
+        tracing::info!(tap_name, "deleted TAP");
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Cannot find device") || stderr.contains("does not exist") {
+        tracing::info!(tap_name, "TAP disappeared before delete completed");
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    tracing::warn!(
+        tap_name,
+        status = %output.status,
+        stdout = %stdout.trim(),
+        stderr = %stderr.trim(),
+        "failed to delete TAP"
+    );
+    bail!(
+        "ip link delete {tap_name} failed with {}; stderr={}",
+        output.status,
+        stderr.trim()
+    );
+}
+
 fn cleanup_all() -> anyhow::Result<()> {
+    tracing::info!("cleaning all Aegis TAP devices");
     let output = Command::new("ip")
         .args(["-o", "link", "show"])
         .output()
@@ -282,11 +413,36 @@ fn cleanup_all() -> anyhow::Result<()> {
             .and_then(|part| part.split('@').next())
         {
             if name.starts_with("ag") && name[2..].chars().all(|ch| ch.is_ascii_digit()) {
-                let _ = teardown_tap(name);
+                if let Err(error) = teardown_tap(name) {
+                    tracing::warn!(?error, tap_name = name, "failed to clean TAP");
+                }
             }
         }
     }
+    let _ = Command::new("nft")
+        .args(["delete", "table", "inet", "aegis"])
+        .stderr(Stdio::null())
+        .status();
     Ok(())
+}
+
+fn delete_stage_chain_if_present(slot: &str) -> anyhow::Result<()> {
+    let chain = format!("stage_{slot}");
+    if nft_exists(["list", "chain", "inet", "aegis", &chain])? {
+        run("nft", &["delete", "chain", "inet", "aegis", &chain])?;
+        tracing::info!(chain, "deleted nft chain");
+    } else {
+        tracing::info!(chain, "nft chain already absent");
+    }
+    Ok(())
+}
+
+fn nft_exists<const N: usize>(args: [&str; N]) -> anyhow::Result<bool> {
+    let output = Command::new("nft")
+        .args(args)
+        .output()
+        .context("failed to inspect nft state")?;
+    Ok(output.status.success())
 }
 
 fn validate_name(name: &str) -> anyhow::Result<()> {
@@ -302,9 +458,26 @@ fn validate_name(name: &str) -> anyhow::Result<()> {
 }
 
 fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new(program).args(args).status()?;
-    if !status.success() {
-        bail!("{program} {} failed with {status}", args.join(" "));
+    let output = Command::new(program).args(args).output()?;
+    if output.status.success() {
+        tracing::info!(program, args = ?args, "command succeeded");
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            program,
+            args = ?args,
+            status = %output.status,
+            stdout = %stdout.trim(),
+            stderr = %stderr.trim(),
+            "command failed"
+        );
+        bail!(
+            "{program} {} failed with {}; stderr={}",
+            args.join(" "),
+            output.status,
+            stderr.trim()
+        );
     }
     Ok(())
 }

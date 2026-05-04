@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     num::NonZeroU64,
@@ -162,6 +162,38 @@ struct SessionEvent {
     created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, FromRow)]
+struct ConversationMessage {
+    id: Uuid,
+    session_id: Uuid,
+    role: String,
+    content: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+struct InteractiveSession {
+    id: Uuid,
+    session_id: Uuid,
+    shim_session_id: Uuid,
+    command: String,
+    purpose: String,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    closed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+struct InteractiveTranscriptChunk {
+    id: Uuid,
+    interactive_session_id: Uuid,
+    cursor: i64,
+    stream: String,
+    data: String,
+    created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Deserialize)]
 struct LoginRequest {
     email: String,
@@ -205,6 +237,44 @@ struct ShimTunnelResponse {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct ShimInteractiveCreateRequest {
+    command: String,
+    purpose: Option<String>,
+    timeout_seconds: Option<u64>,
+    idle_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ShimInteractiveInputRequest {
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShimInteractiveSessionResponse {
+    id: Uuid,
+    command: String,
+    purpose: String,
+    status: String,
+    started_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ShimInteractiveFrame {
+    cursor: u64,
+    stream: String,
+    data: String,
+    time: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShimInteractiveOutputResponse {
+    cursor: u64,
+    status: String,
+    frames: Vec<ShimInteractiveFrame>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct AgentCommandRequest {
     command: String,
@@ -222,6 +292,24 @@ struct AgentCommandResponse {
 #[derive(Debug, Deserialize)]
 struct AgentMessageRequest {
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractiveStartRequest {
+    command: String,
+    purpose: Option<String>,
+    timeout_seconds: Option<u64>,
+    idle_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractiveInputRequest {
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractiveTranscriptQuery {
+    after_cursor: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -249,6 +337,11 @@ struct AgentCommandExecution {
 struct LlmPlan {
     answer: String,
     commands: Vec<AgentPlannedCommand>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmAnswer {
+    answer: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,7 +410,28 @@ struct WsAuth {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SessionWsClientMessage {
-    AgentMessage { request_id: String, message: String },
+    AgentMessage {
+        request_id: String,
+        message: String,
+    },
+    InteractiveStart {
+        request_id: String,
+        command: String,
+        purpose: Option<String>,
+    },
+    InteractiveAttach {
+        request_id: String,
+        terminal_id: Uuid,
+    },
+    InteractiveInput {
+        request_id: String,
+        terminal_id: Uuid,
+        data: String,
+    },
+    InteractiveStop {
+        request_id: String,
+        terminal_id: Uuid,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -325,6 +439,8 @@ struct SessionRealtimeSnapshot {
     kind: &'static str,
     session: Session,
     events: Vec<SessionEvent>,
+    messages: Vec<ConversationMessage>,
+    interactive_sessions: Vec<InteractiveSession>,
     server_time: DateTime<Utc>,
 }
 
@@ -370,12 +486,51 @@ struct SessionAgentError {
     server_time: DateTime<Utc>,
 }
 
-enum SessionWsAgentUpdate {
+#[derive(Debug, Serialize)]
+struct SessionInteractiveStarted {
+    kind: &'static str,
+    request_id: String,
+    terminal: InteractiveSession,
+    server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionInteractiveOutput {
+    kind: &'static str,
+    terminal_id: Uuid,
+    cursor: i64,
+    stream: String,
+    data: String,
+    time: DateTime<Utc>,
+    server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionInteractiveStopped {
+    kind: &'static str,
+    request_id: String,
+    terminal_id: Uuid,
+    status: String,
+    server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionInteractiveError {
+    kind: &'static str,
+    request_id: String,
+    error: String,
+    server_time: DateTime<Utc>,
+}
+
+enum SessionWsUpdate {
     Progress(SessionAgentProgress),
     Finished {
         request_id: String,
         result: Result<AgentTurnResponse, String>,
     },
+    InteractiveOutput(SessionInteractiveOutput),
+    InteractiveStopped(SessionInteractiveStopped),
+    InteractiveError(SessionInteractiveError),
 }
 
 #[derive(Debug, FromRow)]
@@ -387,9 +542,22 @@ struct StageRuntimeRow {
     tap_name: Option<String>,
 }
 
+#[derive(Debug, FromRow)]
+struct InteractiveMemoryRow {
+    command: String,
+    status: String,
+    cursor: i64,
+    stream: String,
+    data: String,
+    created_at: DateTime<Utc>,
+}
+
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
 const MAX_AGENT_PLAN_COMMANDS: usize = 3;
+const AGENT_MEMORY_EVENT_LIMIT: usize = 4000;
+const AGENT_MEMORY_STREAM_LIMIT: usize = 1200;
+const AGENT_FINAL_OBSERVATION_LIMIT: usize = 8000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -485,6 +653,26 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/sessions/{session_id}/agent/messages",
             post(run_agent_turn),
+        )
+        .route(
+            "/api/sessions/{session_id}/messages",
+            get(list_conversation_messages),
+        )
+        .route(
+            "/api/sessions/{session_id}/interactive",
+            get(list_interactive_sessions).post(start_interactive_session),
+        )
+        .route(
+            "/api/sessions/{session_id}/interactive/{terminal_id}/input",
+            post(send_interactive_input),
+        )
+        .route(
+            "/api/sessions/{session_id}/interactive/{terminal_id}/stop",
+            post(stop_interactive_session),
+        )
+        .route(
+            "/api/sessions/{session_id}/interactive/{terminal_id}/transcript",
+            get(list_interactive_transcript),
         )
         .route(
             "/api/sessions/{session_id}/tunnel/openvpn",
@@ -1936,6 +2124,7 @@ async fn dismiss_session(
     event_message: &str,
     session_status: &str,
 ) -> Result<(), ApiError> {
+    stop_session_interactive_terminals(state, session_id, session_status).await?;
     if let Some(shim_url) = stage_shim_url(&state.db, session_id).await? {
         if let Err(error) = disconnect_stage_tunnel(&state.http, &shim_url).await {
             tracing::warn!(?error, %session_id, "failed to disconnect stage tunnel");
@@ -2112,6 +2301,13 @@ async fn reconcile_stale_stage_sessions(state: &AppState) -> anyhow::Result<()> 
         sqlx::query(
             "UPDATE stages SET status = 'destroyed', stage_pid = NULL WHERE session_id = $1",
         )
+        .bind(row.session_id)
+        .execute(&state.db)
+        .await?;
+        sqlx::query(
+            "UPDATE interactive_sessions SET status = 'paused', updated_at = $1, closed_at = COALESCE(closed_at, $1) WHERE session_id = $2 AND status = 'running'",
+        )
+        .bind(Utc::now())
         .bind(row.session_id)
         .execute(&state.db)
         .await?;
@@ -2397,7 +2593,7 @@ async fn execute_agent_turn(
     session_id: Uuid,
     message: String,
     request_id: Option<String>,
-    progress_tx: Option<mpsc::UnboundedSender<SessionWsAgentUpdate>>,
+    progress_tx: Option<mpsc::UnboundedSender<SessionWsUpdate>>,
 ) -> Result<AgentTurnResponse, ApiError> {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -2414,7 +2610,12 @@ async fn execute_agent_turn(
         "agent turn requested"
     );
     let session = load_session(&state.db, session_id).await?;
-    let events = recent_events(&state.db, session_id, 20).await?;
+    let events = recent_events(&state.db, session_id, 40).await?;
+    let conversation = recent_conversation_messages(&state.db, session_id, 16).await?;
+    let interactive_memory =
+        recent_interactive_transcript_memory(&state.db, session_id, 8000).await?;
+    let mut completed_commands = recent_completed_agent_commands(&events);
+    let allow_repeat = operator_requested_command_repeat(&message);
 
     push_event(
         &state.db,
@@ -2423,6 +2624,7 @@ async fn execute_agent_turn(
         &format!("User task: {message}"),
     )
     .await?;
+    push_conversation_message(&state.db, session_id, "user", &message).await?;
     touch_session(&state.db, session_id).await?;
 
     emit_agent_progress(
@@ -2432,7 +2634,15 @@ async fn execute_agent_turn(
         "Planning commands with the local model",
         None,
     );
-    let plan = plan_agent_turn(state, &session, &events, &message).await?;
+    let plan = plan_agent_turn(
+        state,
+        &session,
+        &events,
+        &conversation,
+        &interactive_memory,
+        &message,
+    )
+    .await?;
     push_event(
         &state.db,
         session_id,
@@ -2450,6 +2660,39 @@ async fn execute_agent_turn(
 
     let mut executions = Vec::new();
     for planned in plan.commands.iter().take(MAX_AGENT_PLAN_COMMANDS) {
+        let normalized_command = normalize_agent_command_for_memory(&planned.command);
+        if !allow_repeat && completed_commands.contains(&normalized_command) {
+            let reason = "same command already completed recently";
+            push_event(
+                &state.db,
+                session_id,
+                "agent",
+                &format!("Skipped command: {} ({reason})", planned.command),
+            )
+            .await?;
+            emit_agent_progress(
+                &progress_tx,
+                request_id.as_deref(),
+                "command_skipped",
+                &format!("Skipped command: {reason}"),
+                Some(AgentProgressCommand {
+                    command: planned.command.clone(),
+                    purpose: planned.purpose.clone(),
+                    status: "skipped",
+                    skip_reason: Some(reason.to_string()),
+                    result: None,
+                }),
+            );
+            executions.push(AgentCommandExecution {
+                command: planned.command.clone(),
+                purpose: planned.purpose.clone(),
+                skipped: true,
+                skip_reason: Some(reason.to_string()),
+                result: None,
+            });
+            continue;
+        }
+
         if let Some(reason) = agent_command_rejection_reason(&planned.command) {
             push_event(
                 &state.db,
@@ -2503,7 +2746,7 @@ async fn execute_agent_turn(
         if result.exit_code == Some(124) && result.stderr.trim().is_empty() {
             result.stderr = format!("command timed out after {command_budget_seconds}s");
         }
-        let command_failed = !result.accepted || result.exit_code == Some(124);
+        let command_failed = agent_command_result_status(&result) != "completed";
         let status = if command_failed {
             "failed"
         } else {
@@ -2515,6 +2758,16 @@ async fn execute_agent_turn(
             format!("LLM command executed: {}", planned.command)
         };
         push_event(&state.db, session_id, "agent", &event_message).await?;
+        push_event(
+            &state.db,
+            session_id,
+            "agent_observation",
+            &format_agent_command_result_event(planned, &result),
+        )
+        .await?;
+        if !command_failed {
+            completed_commands.insert(normalized_command);
+        }
         emit_agent_progress(
             &progress_tx,
             request_id.as_deref(),
@@ -2545,14 +2798,45 @@ async fn execute_agent_turn(
         });
     }
 
+    let answer = match finalize_agent_turn_answer(
+        state,
+        &session,
+        &events,
+        &conversation,
+        &interactive_memory,
+        &message,
+        &plan.answer,
+        &executions,
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!(
+                %session_id,
+                error = %api_error_message(&error),
+                "failed to finalize agent answer; using command-output fallback"
+            );
+            fallback_agent_turn_answer(&plan.answer, &executions)
+        }
+    };
+    push_event(
+        &state.db,
+        session_id,
+        "agent",
+        &format!("Agent response: {}", truncate_chars(&answer, 1000)),
+    )
+    .await?;
+    push_conversation_message(&state.db, session_id, "assistant", &answer).await?;
+
     Ok(AgentTurnResponse {
-        answer: plan.answer,
+        answer,
         commands: executions,
     })
 }
 
 fn emit_agent_progress(
-    progress_tx: &Option<mpsc::UnboundedSender<SessionWsAgentUpdate>>,
+    progress_tx: &Option<mpsc::UnboundedSender<SessionWsUpdate>>,
     request_id: Option<&str>,
     phase: &'static str,
     message: &str,
@@ -2562,7 +2846,7 @@ fn emit_agent_progress(
         return;
     };
 
-    let _ = progress_tx.send(SessionWsAgentUpdate::Progress(SessionAgentProgress {
+    let _ = progress_tx.send(SessionWsUpdate::Progress(SessionAgentProgress {
         kind: "agent_progress",
         request_id: request_id.to_string(),
         phase,
@@ -2659,17 +2943,480 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+fn normalize_agent_command_for_memory(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn operator_requested_command_repeat(message: &str) -> bool {
+    let normalized = message.to_ascii_lowercase();
+    [
+        "again",
+        "rerun",
+        "re-run",
+        "repeat",
+        "retry",
+        "refresh",
+        "run it again",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+fn recent_completed_agent_commands(events: &[SessionEvent]) -> HashSet<String> {
+    let mut commands = HashSet::new();
+    for event in events {
+        if event.kind == "agent_observation" {
+            if !event
+                .message
+                .lines()
+                .any(|line| line.trim() == "status: completed")
+            {
+                continue;
+            }
+            if let Some(command) = event
+                .message
+                .lines()
+                .find_map(|line| line.strip_prefix("command: "))
+            {
+                commands.insert(normalize_agent_command_for_memory(command));
+            }
+            continue;
+        }
+
+        if event.kind == "agent" {
+            if let Some(command) = event.message.strip_prefix("LLM command executed: ") {
+                commands.insert(normalize_agent_command_for_memory(command));
+            }
+        }
+    }
+    commands
+}
+
+fn agent_command_result_status(result: &AgentCommandResponse) -> &'static str {
+    if result.accepted && result.exit_code == Some(0) {
+        "completed"
+    } else if result.exit_code == Some(124) {
+        "timed_out"
+    } else {
+        "failed"
+    }
+}
+
+fn format_agent_command_result_event(
+    planned: &AgentPlannedCommand,
+    result: &AgentCommandResponse,
+) -> String {
+    let stdout = summarize_agent_stdio(&result.stdout, AGENT_MEMORY_STREAM_LIMIT);
+    let stderr = summarize_agent_stdio(&result.stderr, AGENT_MEMORY_STREAM_LIMIT);
+    let message = format!(
+        "Command observation\ncommand: {}\npurpose: {}\nstatus: {}\naccepted: {}\nexit_code: {}\nstdout:\n{}\nstderr:\n{}",
+        planned.command,
+        planned.purpose,
+        agent_command_result_status(result),
+        result.accepted,
+        result
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        stdout,
+        stderr
+    );
+    truncate_chars(&message, AGENT_MEMORY_EVENT_LIMIT)
+}
+
+fn summarize_agent_stdio(output: &str, max_chars: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        "(empty)".to_string()
+    } else {
+        truncate_middle_chars(trimmed, max_chars)
+    }
+}
+
+fn truncate_middle_chars(value: &str, max_chars: usize) -> String {
+    let char_count = value.chars().count();
+    if char_count <= max_chars {
+        return value.to_string();
+    }
+    if max_chars < 32 {
+        return truncate_chars(value, max_chars);
+    }
+
+    let head_len = max_chars / 2;
+    let tail_len = max_chars - head_len;
+    let head = value.chars().take(head_len).collect::<String>();
+    let tail = value
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+    format!("{head}\n... truncated ...\n{tail}")
+}
+
+async fn finalize_agent_turn_answer(
+    state: &AppState,
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+    plan_answer: &str,
+    executions: &[AgentCommandExecution],
+) -> Result<String, ApiError> {
+    if executions.is_empty() {
+        return Ok(plan_answer.trim().to_string());
+    }
+
+    match state.config.llm_provider {
+        LlmProvider::Mock => Ok(fallback_agent_turn_answer(plan_answer, executions)),
+        LlmProvider::Command => {
+            command_llm_answer(
+                state,
+                session,
+                events,
+                conversation,
+                interactive_memory,
+                message,
+                plan_answer,
+                executions,
+            )
+            .await
+        }
+        LlmProvider::OpenAiCompatible => {
+            openai_compatible_answer(
+                state,
+                session,
+                events,
+                conversation,
+                interactive_memory,
+                message,
+                plan_answer,
+                executions,
+            )
+            .await
+        }
+    }
+}
+
+async fn openai_compatible_answer(
+    state: &AppState,
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+    plan_answer: &str,
+    executions: &[AgentCommandExecution],
+) -> Result<String, ApiError> {
+    let url = format!(
+        "{}/chat/completions",
+        state.config.llm_base_url.trim_end_matches('/')
+    );
+    let request = OpenAiChatRequest {
+        model: state.config.llm_model.clone(),
+        temperature: state.config.llm_temperature,
+        max_tokens: state.config.llm_max_tokens.min(512),
+        messages: vec![
+            OpenAiChatMessage {
+                role: "system",
+                content: agent_answer_system_prompt(),
+            },
+            OpenAiChatMessage {
+                role: "user",
+                content: agent_answer_user_prompt(
+                    session,
+                    events,
+                    conversation,
+                    interactive_memory,
+                    message,
+                    plan_answer,
+                    executions,
+                ),
+            },
+        ],
+    };
+    tracing::info!(
+        session_id = %session.id,
+        model = %request.model,
+        max_tokens = request.max_tokens,
+        "requesting LLM provider final answer"
+    );
+
+    let mut builder = state.http.post(url).json(&request);
+    if let Some(api_key) = &state.config.llm_api_key {
+        builder = builder.bearer_auth(api_key);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to reach LLM provider: {error}")))?;
+
+    if !response.status().is_success() {
+        return Err(bad_gateway(&format!(
+            "LLM provider rejected final answer request: {}",
+            response.status()
+        )));
+    }
+
+    let response = response
+        .json::<OpenAiChatResponse>()
+        .await
+        .map_err(|error| bad_gateway(&format!("invalid LLM provider response: {error}")))?;
+    let content = response
+        .choices
+        .first()
+        .map(|choice| choice.message.content.trim())
+        .ok_or_else(|| bad_gateway("LLM provider returned no final answer choices"))?;
+    let finish_reason = response
+        .choices
+        .first()
+        .and_then(|choice| choice.finish_reason.as_deref())
+        .unwrap_or("unknown");
+    tracing::info!(
+        session_id = %session.id,
+        finish_reason,
+        response_chars = content.chars().count(),
+        response_preview = %truncate_chars(content, 500),
+        "received LLM provider final answer"
+    );
+    parse_llm_answer(content)
+}
+
+async fn command_llm_answer(
+    state: &AppState,
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+    plan_answer: &str,
+    executions: &[AgentCommandExecution],
+) -> Result<String, ApiError> {
+    let command = state.config.llm_command.as_ref().ok_or_else(|| {
+        bad_gateway("AEGIS_LLM_COMMAND is required when AEGIS_LLM_PROVIDER=command")
+    })?;
+    tracing::info!(command, session_id = %session.id, "finalizing agent answer via LLM command");
+    let request = CommandLlmRequest {
+        model_path: state.config.model_path.display().to_string(),
+        model: state.config.llm_model.clone(),
+        system: agent_answer_system_prompt(),
+        user: agent_answer_user_prompt(
+            session,
+            events,
+            conversation,
+            interactive_memory,
+            message,
+            plan_answer,
+            executions,
+        ),
+    };
+    let request = serde_json::to_vec(&request)
+        .map_err(|error| bad_gateway(&format!("failed to encode LLM command request: {error}")))?;
+
+    let mut child = Command::new(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| bad_gateway(&format!("failed to spawn LLM command {command}: {error}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&request).await.map_err(|error| {
+            bad_gateway(&format!("failed to write LLM command request: {error}"))
+        })?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to wait for LLM command: {error}")))?;
+    if !output.status.success() {
+        tracing::warn!(
+            command,
+            status = %output.status,
+            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+            "LLM command failed while finalizing answer"
+        );
+        return Err(bad_gateway(&format!(
+            "LLM command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let content = String::from_utf8(output.stdout)
+        .map_err(|error| bad_gateway(&format!("LLM command returned non-UTF8 output: {error}")))?;
+    parse_llm_answer(&content)
+}
+
+fn fallback_agent_turn_answer(plan_answer: &str, executions: &[AgentCommandExecution]) -> String {
+    let executed = executions
+        .iter()
+        .filter(|execution| !execution.skipped)
+        .count();
+    let failed = executions
+        .iter()
+        .filter(|execution| {
+            execution
+                .result
+                .as_ref()
+                .map(|result| agent_command_result_status(result) != "completed")
+                .unwrap_or(false)
+        })
+        .count();
+    let skipped = executions
+        .iter()
+        .filter(|execution| execution.skipped)
+        .count();
+
+    let mut answer = plan_answer.trim().to_string();
+    if answer.is_empty() {
+        answer = "I ran the requested assessment step.".to_string();
+    }
+    answer.push_str(&format!(
+        "\n\nObserved {executed} executed command(s), {failed} failed command(s), and {skipped} skipped command(s). The command output is attached below."
+    ));
+    answer
+}
+
+fn agent_turn_observations(executions: &[AgentCommandExecution], max_chars: usize) -> String {
+    let mut observations = String::new();
+    for execution in executions {
+        observations.push_str("---\n");
+        observations.push_str(&format!("command: {}\n", execution.command));
+        observations.push_str(&format!("purpose: {}\n", execution.purpose));
+        if execution.skipped {
+            observations.push_str("status: skipped\n");
+            observations.push_str(&format!(
+                "skip_reason: {}\n",
+                execution.skip_reason.as_deref().unwrap_or("unknown")
+            ));
+            continue;
+        }
+
+        if let Some(result) = &execution.result {
+            observations.push_str(&format!(
+                "status: {}\n",
+                agent_command_result_status(result)
+            ));
+            observations.push_str(&format!("accepted: {}\n", result.accepted));
+            observations.push_str(&format!(
+                "exit_code: {}\n",
+                result
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "null".to_string())
+            ));
+            observations.push_str("stdout:\n");
+            observations.push_str(&summarize_agent_stdio(
+                &result.stdout,
+                AGENT_MEMORY_STREAM_LIMIT,
+            ));
+            observations.push('\n');
+            observations.push_str("stderr:\n");
+            observations.push_str(&summarize_agent_stdio(
+                &result.stderr,
+                AGENT_MEMORY_STREAM_LIMIT,
+            ));
+            observations.push('\n');
+        }
+    }
+    truncate_chars(&observations, max_chars)
+}
+
+fn agent_answer_system_prompt() -> String {
+    r#"You are Project Aegis, a cybersecurity assessment agent. You are provided with a headless Kali Linux box, and all of its commands are available to you.
+
+Rules:
+- Write the final operator-facing response for this turn using only the provided command observations.
+- Be concise and factual.
+- Mention command failures or timeouts when they affect confidence.
+- Do not invent findings that are not supported by command output.
+- Do not request more shell access in this answer.
+- Return ONLY compact JSON with this schema:
+  {"answer":"short final response"}
+- Do not wrap the JSON in Markdown fences or explanatory prose.
+"#
+        .to_string()
+}
+
+fn agent_recent_event_memory(events: &[SessionEvent], max_chars: usize) -> String {
+    let lines = events
+        .iter()
+        .map(|event| format!("{}: {} - {}", event.created_at, event.kind, event.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.trim().is_empty() {
+        "(empty)".to_string()
+    } else {
+        truncate_chars(&lines, max_chars)
+    }
+}
+
+fn nonempty_memory(memory: &str) -> &str {
+    if memory.trim().is_empty() {
+        "(empty)"
+    } else {
+        memory
+    }
+}
+
+fn agent_answer_user_prompt(
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+    plan_answer: &str,
+    executions: &[AgentCommandExecution],
+) -> String {
+    format!(
+        "Session: {} ({})\ninitial_target_ip={}\nOperator task:\n{}\nRecent conversation before this turn:\n{}\nInitial model plan summary:\n{}\nRecent one-shot command memory before this turn:\n{}\nRecent interactive terminal memory before this turn:\n{}\nThis turn observations:\n{}",
+        session.name,
+        session.status,
+        session.target_ip.as_deref().unwrap_or("not_set"),
+        message,
+        conversation_transcript(conversation, 4000),
+        plan_answer,
+        agent_recent_event_memory(events, 4000),
+        nonempty_memory(interactive_memory),
+        agent_turn_observations(executions, AGENT_FINAL_OBSERVATION_LIMIT)
+    )
+}
+
 async fn plan_agent_turn(
     state: &AppState,
     session: &Session,
     events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
     message: &str,
 ) -> Result<LlmPlan, ApiError> {
     match state.config.llm_provider {
         LlmProvider::Mock => Ok(mock_llm_plan(message)),
-        LlmProvider::Command => command_llm_plan(state, session, events, message).await,
+        LlmProvider::Command => {
+            command_llm_plan(
+                state,
+                session,
+                events,
+                conversation,
+                interactive_memory,
+                message,
+            )
+            .await
+        }
         LlmProvider::OpenAiCompatible => {
-            openai_compatible_plan(state, session, events, message).await
+            openai_compatible_plan(
+                state,
+                session,
+                events,
+                conversation,
+                interactive_memory,
+                message,
+            )
+            .await
         }
     }
 }
@@ -2700,6 +3447,8 @@ async fn openai_compatible_plan(
     state: &AppState,
     session: &Session,
     events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
     message: &str,
 ) -> Result<LlmPlan, ApiError> {
     let url = format!(
@@ -2710,16 +3459,7 @@ async fn openai_compatible_plan(
         model: state.config.llm_model.clone(),
         temperature: state.config.llm_temperature,
         max_tokens: state.config.llm_max_tokens,
-        messages: vec![
-            OpenAiChatMessage {
-                role: "system",
-                content: agent_system_prompt(),
-            },
-            OpenAiChatMessage {
-                role: "user",
-                content: agent_user_prompt(session, events, message),
-            },
-        ],
+        messages: agent_chat_messages(session, events, conversation, interactive_memory, message),
     };
     tracing::info!(
         session_id = %session.id,
@@ -2773,6 +3513,8 @@ async fn command_llm_plan(
     state: &AppState,
     session: &Session,
     events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
     message: &str,
 ) -> Result<LlmPlan, ApiError> {
     let command = state.config.llm_command.as_ref().ok_or_else(|| {
@@ -2783,7 +3525,7 @@ async fn command_llm_plan(
         model_path: state.config.model_path.display().to_string(),
         model: state.config.llm_model.clone(),
         system: agent_system_prompt(),
-        user: agent_user_prompt(session, events, message),
+        user: agent_user_prompt(session, events, conversation, interactive_memory, message),
     };
     let request = serde_json::to_vec(&request)
         .map_err(|error| bad_gateway(&format!("failed to encode LLM command request: {error}")))?;
@@ -2864,6 +3606,69 @@ fn parse_llm_plan(content: &str) -> Result<LlmPlan, ApiError> {
         },
         commands: Vec::new(),
     })
+}
+
+fn parse_llm_answer(content: &str) -> Result<String, ApiError> {
+    let trimmed = content.trim();
+    if let Ok(answer) = serde_json::from_str::<LlmAnswer>(trimmed) {
+        return Ok(normalize_llm_answer(answer));
+    }
+    if let Ok(plan) = serde_json::from_str::<LlmPlan>(trimmed) {
+        return Ok(normalize_llm_answer(LlmAnswer {
+            answer: plan.answer,
+        }));
+    }
+
+    for fenced in markdown_code_fence_bodies(trimmed) {
+        if let Ok(answer) = serde_json::from_str::<LlmAnswer>(fenced) {
+            return Ok(normalize_llm_answer(answer));
+        }
+        if let Ok(plan) = serde_json::from_str::<LlmPlan>(fenced) {
+            return Ok(normalize_llm_answer(LlmAnswer {
+                answer: plan.answer,
+            }));
+        }
+        for candidate in json_object_candidates(fenced) {
+            if let Ok(answer) = serde_json::from_str::<LlmAnswer>(candidate) {
+                return Ok(normalize_llm_answer(answer));
+            }
+            if let Ok(plan) = serde_json::from_str::<LlmPlan>(candidate) {
+                return Ok(normalize_llm_answer(LlmAnswer {
+                    answer: plan.answer,
+                }));
+            }
+        }
+    }
+
+    for candidate in json_object_candidates(trimmed) {
+        if let Ok(answer) = serde_json::from_str::<LlmAnswer>(candidate) {
+            return Ok(normalize_llm_answer(answer));
+        }
+        if let Ok(plan) = serde_json::from_str::<LlmPlan>(candidate) {
+            return Ok(normalize_llm_answer(LlmAnswer {
+                answer: plan.answer,
+            }));
+        }
+    }
+
+    tracing::warn!(
+        response_preview = %truncate_chars(trimmed, 800),
+        "LLM final answer was not valid answer JSON; using raw text"
+    );
+    if trimmed.is_empty() {
+        Ok("The model returned an empty final answer.".to_string())
+    } else {
+        Ok(truncate_chars(trimmed, 4000))
+    }
+}
+
+fn normalize_llm_answer(mut answer: LlmAnswer) -> String {
+    answer.answer = answer.answer.trim().to_string();
+    if answer.answer.is_empty() {
+        "The model returned an empty final answer.".to_string()
+    } else {
+        truncate_chars(&answer.answer, 4000)
+    }
 }
 
 fn normalize_llm_plan(mut plan: LlmPlan) -> LlmPlan {
@@ -2972,7 +3777,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 }
 
 fn agent_system_prompt() -> String {
-    r#"You are DeepHat, created by Kindo.ai. In Project Aegis you are a cybersecurity assessment agent running inside an isolated Kali Stage.
+    r#"You are Project Aegis, a cybersecurity assessment agent. You are provided with a headless Kali Linux box, and all of its commands are available to you.
 
 Rules:
 - Only assess systems reachable through the customer-provided OpenVPN tunnel.
@@ -2980,6 +3785,9 @@ Rules:
 - Prefer read-only discovery and verification commands.
 - Do not run destructive commands, persistence, credential theft, denial-of-service, exploit deployment, or data exfiltration.
 - Use shell commands only when needed to inspect the workspace, tunnel, or in-scope customer network.
+- Treat Recent events as memory. If command observations are present, use their stdout/stderr to decide the next step.
+- Treat Recent interactive terminal transcript as operator-provided tool memory. Use it when answering follow-up questions or planning the next bounded command.
+- Do not repeat a successful command from Recent events unless the operator explicitly asks for a rerun.
 - Every network command must be bounded. Use curl with --connect-timeout 5 --max-time 15, wget with --timeout=15 --tries=1, ping with -c 3 -W 2, and nmap with --host-timeout 60s --max-retries 1.
 - Avoid commands that can wait forever for a service response.
 - Return at most 3 commands.
@@ -2994,7 +3802,92 @@ Rules:
         .to_string()
 }
 
-fn agent_user_prompt(session: &Session, events: &[SessionEvent], message: &str) -> String {
+fn agent_chat_messages(
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+) -> Vec<OpenAiChatMessage> {
+    let mut messages = vec![
+        OpenAiChatMessage {
+            role: "system",
+            content: agent_system_prompt(),
+        },
+        OpenAiChatMessage {
+            role: "user",
+            content: agent_context_prompt(session, events, interactive_memory),
+        },
+    ];
+
+    for item in conversation
+        .iter()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        messages.push(OpenAiChatMessage {
+            role: conversation_role_for_llm(&item.role),
+            content: truncate_chars(&item.content, 2000),
+        });
+    }
+
+    messages.push(OpenAiChatMessage {
+        role: "user",
+        content: format!(
+            "Operator task:\n{message}\n\nReturn the next bounded command plan as JSON."
+        ),
+    });
+    messages
+}
+
+fn conversation_role_for_llm(role: &str) -> &'static str {
+    match role {
+        "assistant" => "assistant",
+        "system" => "user",
+        _ => "user",
+    }
+}
+
+fn conversation_transcript(conversation: &[ConversationMessage], max_chars: usize) -> String {
+    let transcript = conversation
+        .iter()
+        .map(|message| {
+            format!(
+                "{} {}: {}",
+                message.created_at, message.role, message.content
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if transcript.trim().is_empty() {
+        "(empty)".to_string()
+    } else {
+        truncate_chars(&transcript, max_chars)
+    }
+}
+
+fn agent_user_prompt(
+    session: &Session,
+    events: &[SessionEvent],
+    conversation: &[ConversationMessage],
+    interactive_memory: &str,
+    message: &str,
+) -> String {
+    format!(
+        "{}\nRecent conversation:\n{}\n\nOperator task:\n{message}",
+        agent_context_prompt(session, events, interactive_memory),
+        conversation_transcript(conversation, 5000)
+    )
+}
+
+fn agent_context_prompt(
+    session: &Session,
+    events: &[SessionEvent],
+    interactive_memory: &str,
+) -> String {
     let stage = session
         .stage
         .as_ref()
@@ -3017,10 +3910,11 @@ fn agent_user_prompt(session: &Session, events: &[SessionEvent], message: &str) 
         .join("\n");
 
     format!(
-        "Session: {} ({})\ninitial_target_ip={}\n{stage}\n{tunnel}\nRecent events:\n{event_lines}\n\nOperator task:\n{message}",
+        "Session: {} ({})\ninitial_target_ip={}\n{stage}\n{tunnel}\nRecent events, including one-shot command observations from previous turns:\n{event_lines}\nRecent interactive terminal transcript:\n{}",
         session.name,
         session.status,
-        session.target_ip.as_deref().unwrap_or("not_set")
+        session.target_ip.as_deref().unwrap_or("not_set"),
+        nonempty_memory(interactive_memory)
     )
 }
 
@@ -3117,6 +4011,89 @@ async fn list_events(
     Ok(Json(events))
 }
 
+async fn list_conversation_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<Vec<ConversationMessage>>, ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+    let messages = conversation_messages(&state.db, session_id).await?;
+
+    Ok(Json(messages))
+}
+
+async fn list_interactive_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<Vec<InteractiveSession>>, ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+
+    Ok(Json(
+        load_interactive_sessions(&state.db, session_id).await?,
+    ))
+}
+
+async fn start_interactive_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<Uuid>,
+    Json(payload): Json<InteractiveStartRequest>,
+) -> Result<(StatusCode, Json<InteractiveSession>), ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+    let terminal = create_interactive_terminal(&state, session_id, payload).await?;
+
+    Ok((StatusCode::CREATED, Json(terminal)))
+}
+
+async fn send_interactive_input(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, terminal_id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<InteractiveInputRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+    send_interactive_input_to_terminal(&state, session_id, terminal_id, &payload.data).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stop_interactive_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, terminal_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<InteractiveSession>, ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+    let terminal = stop_interactive_terminal(&state, session_id, terminal_id, "stopped").await?;
+
+    Ok(Json(terminal))
+}
+
+async fn list_interactive_transcript(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, terminal_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<InteractiveTranscriptQuery>,
+) -> Result<Json<Vec<InteractiveTranscriptChunk>>, ApiError> {
+    let user = current_user(&state.db, &headers).await?;
+    ensure_session_access(&state.db, &user, session_id).await?;
+    ensure_interactive_session_belongs_to_session(&state.db, session_id, terminal_id).await?;
+    let chunks = interactive_transcript_after(
+        &state.db,
+        terminal_id,
+        query.after_cursor.unwrap_or(0),
+        1000,
+    )
+    .await?;
+
+    Ok(Json(chunks))
+}
+
 async fn session_ws(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
@@ -3133,7 +4110,7 @@ async fn session_ws(
 
 async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uuid) {
     tracing::info!(%session_id, "session websocket connected");
-    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<SessionWsAgentUpdate>();
+    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<SessionWsUpdate>();
     let mut snapshot_tick = tokio::time::interval(Duration::from_secs(1));
     snapshot_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -3159,12 +4136,12 @@ async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uui
             }
             Some(update) = agent_rx.recv() => {
                 match update {
-                    SessionWsAgentUpdate::Progress(payload) => {
+                    SessionWsUpdate::Progress(payload) => {
                         if !send_ws_payload(&mut socket, &payload, session_id, "agent_progress").await {
                             break;
                         }
                     }
-                    SessionWsAgentUpdate::Finished { request_id, result } => {
+                    SessionWsUpdate::Finished { request_id, result } => {
                         match result {
                             Ok(result) => {
                                 let payload = SessionAgentResult {
@@ -3188,6 +4165,21 @@ async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uui
                                     break;
                                 }
                             }
+                        }
+                    }
+                    SessionWsUpdate::InteractiveOutput(payload) => {
+                        if !send_ws_payload(&mut socket, &payload, session_id, "interactive_output").await {
+                            break;
+                        }
+                    }
+                    SessionWsUpdate::InteractiveStopped(payload) => {
+                        if !send_ws_payload(&mut socket, &payload, session_id, "interactive_stopped").await {
+                            break;
+                        }
+                    }
+                    SessionWsUpdate::InteractiveError(payload) => {
+                        if !send_ws_payload(&mut socket, &payload, session_id, "interactive_error").await {
+                            break;
                         }
                     }
                 }
@@ -3259,10 +4251,14 @@ async fn session_ws_snapshot(
 ) -> Result<SessionRealtimeSnapshot, ApiError> {
     let session = load_session(&state.db, session_id).await?;
     let events = recent_events(&state.db, session_id, 100).await?;
+    let messages = conversation_messages(&state.db, session_id).await?;
+    let interactive_sessions = load_interactive_sessions(&state.db, session_id).await?;
     Ok(SessionRealtimeSnapshot {
         kind: "snapshot",
         session,
         events,
+        messages,
+        interactive_sessions,
         server_time: Utc::now(),
     })
 }
@@ -3271,7 +4267,7 @@ async fn handle_session_ws_client_message(
     socket: &mut WebSocket,
     state: &AppState,
     session_id: Uuid,
-    agent_tx: &mpsc::UnboundedSender<SessionWsAgentUpdate>,
+    agent_tx: &mpsc::UnboundedSender<SessionWsUpdate>,
     text: &str,
 ) -> bool {
     match serde_json::from_str::<SessionWsClientMessage>(text) {
@@ -3308,10 +4304,164 @@ async fn handle_session_ws_client_message(
                 )
                 .await
                 .map_err(|error| api_error_message(&error).to_string());
-                let _ = agent_tx.send(SessionWsAgentUpdate::Finished { request_id, result });
+                let _ = agent_tx.send(SessionWsUpdate::Finished { request_id, result });
             });
             true
         }
+        Ok(SessionWsClientMessage::InteractiveStart {
+            request_id,
+            command,
+            purpose,
+        }) => {
+            tracing::info!(
+                %session_id,
+                request_id = %request_id,
+                command = %command,
+                "interactive websocket start requested"
+            );
+            match create_interactive_terminal(
+                state,
+                session_id,
+                InteractiveStartRequest {
+                    command,
+                    purpose,
+                    timeout_seconds: None,
+                    idle_timeout_seconds: None,
+                },
+            )
+            .await
+            {
+                Ok(terminal) => {
+                    let payload = SessionInteractiveStarted {
+                        kind: "interactive_started",
+                        request_id: request_id.clone(),
+                        terminal: terminal.clone(),
+                        server_time: Utc::now(),
+                    };
+                    if !send_ws_payload(socket, &payload, session_id, "interactive_started").await {
+                        return false;
+                    }
+                    spawn_interactive_output_poller(
+                        state.clone(),
+                        session_id,
+                        terminal.id,
+                        terminal.shim_session_id,
+                        0,
+                        agent_tx.clone(),
+                        request_id,
+                    );
+                    true
+                }
+                Err(error) => {
+                    let payload = SessionInteractiveError {
+                        kind: "interactive_error",
+                        request_id,
+                        error: api_error_message(&error).to_string(),
+                        server_time: Utc::now(),
+                    };
+                    send_ws_payload(socket, &payload, session_id, "interactive_error").await
+                }
+            }
+        }
+        Ok(SessionWsClientMessage::InteractiveAttach {
+            request_id,
+            terminal_id,
+        }) => match load_interactive_session(&state.db, session_id, terminal_id).await {
+            Ok(terminal) => {
+                let mut cursor = 0;
+                match interactive_transcript_after(&state.db, terminal_id, 0, 1000).await {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            cursor = cursor.max(chunk.cursor);
+                            let payload = SessionInteractiveOutput {
+                                kind: "interactive_output",
+                                terminal_id,
+                                cursor: chunk.cursor,
+                                stream: chunk.stream,
+                                data: chunk.data,
+                                time: chunk.created_at,
+                                server_time: Utc::now(),
+                            };
+                            if !send_ws_payload(socket, &payload, session_id, "interactive_output")
+                                .await
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let payload = SessionInteractiveError {
+                            kind: "interactive_error",
+                            request_id: request_id.clone(),
+                            error: api_error_message(&error).to_string(),
+                            server_time: Utc::now(),
+                        };
+                        return send_ws_payload(socket, &payload, session_id, "interactive_error")
+                            .await;
+                    }
+                }
+                spawn_interactive_output_poller(
+                    state.clone(),
+                    session_id,
+                    terminal.id,
+                    terminal.shim_session_id,
+                    cursor,
+                    agent_tx.clone(),
+                    request_id,
+                );
+                true
+            }
+            Err(error) => {
+                let payload = SessionInteractiveError {
+                    kind: "interactive_error",
+                    request_id,
+                    error: api_error_message(&error).to_string(),
+                    server_time: Utc::now(),
+                };
+                send_ws_payload(socket, &payload, session_id, "interactive_error").await
+            }
+        },
+        Ok(SessionWsClientMessage::InteractiveInput {
+            request_id,
+            terminal_id,
+            data,
+        }) => match send_interactive_input_to_terminal(state, session_id, terminal_id, &data).await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                let payload = SessionInteractiveError {
+                    kind: "interactive_error",
+                    request_id,
+                    error: api_error_message(&error).to_string(),
+                    server_time: Utc::now(),
+                };
+                send_ws_payload(socket, &payload, session_id, "interactive_error").await
+            }
+        },
+        Ok(SessionWsClientMessage::InteractiveStop {
+            request_id,
+            terminal_id,
+        }) => match stop_interactive_terminal(state, session_id, terminal_id, "stopped").await {
+            Ok(terminal) => {
+                let payload = SessionInteractiveStopped {
+                    kind: "interactive_stopped",
+                    request_id,
+                    terminal_id,
+                    status: terminal.status,
+                    server_time: Utc::now(),
+                };
+                send_ws_payload(socket, &payload, session_id, "interactive_stopped").await
+            }
+            Err(error) => {
+                let payload = SessionInteractiveError {
+                    kind: "interactive_error",
+                    request_id,
+                    error: api_error_message(&error).to_string(),
+                    server_time: Utc::now(),
+                };
+                send_ws_payload(socket, &payload, session_id, "interactive_error").await
+            }
+        },
         Err(error) => {
             tracing::warn!(%session_id, ?error, "invalid session websocket client message");
             let payload = serde_json::json!({
@@ -3345,6 +4495,401 @@ async fn send_ws_payload<T: Serialize>(
     true
 }
 
+async fn create_interactive_terminal(
+    state: &AppState,
+    session_id: Uuid,
+    payload: InteractiveStartRequest,
+) -> Result<InteractiveSession, ApiError> {
+    let command = payload.command.trim().to_string();
+    if command.is_empty() {
+        return Err(bad_request("interactive command cannot be empty"));
+    }
+    if let Some(reason) = interactive_command_rejection_reason(&command) {
+        return Err(bad_request(reason));
+    }
+
+    let shim_url = stage_shim_url(&state.db, session_id)
+        .await?
+        .ok_or_else(|| bad_request("session has no active stage"))?;
+    let shim = start_shim_interactive_session(
+        &state.http,
+        &shim_url,
+        ShimInteractiveCreateRequest {
+            command: command.clone(),
+            purpose: payload.purpose.clone(),
+            timeout_seconds: payload.timeout_seconds.or(Some(900)),
+            idle_timeout_seconds: payload.idle_timeout_seconds.or(Some(180)),
+        },
+    )
+    .await?;
+    let now = Utc::now();
+    let terminal = sqlx::query_as::<_, InteractiveSession>(
+        r#"
+        INSERT INTO interactive_sessions
+            (id, session_id, shim_session_id, command, purpose, status, created_at, updated_at, closed_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)
+        RETURNING id, session_id, shim_session_id, command, purpose, status, created_at, updated_at, closed_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(session_id)
+    .bind(shim.id)
+    .bind(shim.command)
+    .bind(shim.purpose)
+    .bind(shim.status)
+    .bind(shim.started_at)
+    .bind(shim.updated_at)
+    .fetch_one(&state.db)
+    .await
+    .map_err(internal_error)?;
+
+    touch_session(&state.db, session_id).await?;
+    push_event(
+        &state.db,
+        session_id,
+        "interactive",
+        &format!("Interactive terminal started: {}", terminal.command),
+    )
+    .await?;
+    tracing::info!(
+        %session_id,
+        terminal_id = %terminal.id,
+        shim_session_id = %terminal.shim_session_id,
+        command = %terminal.command,
+        created_at = %now,
+        "interactive terminal recorded"
+    );
+
+    Ok(terminal)
+}
+
+async fn send_interactive_input_to_terminal(
+    state: &AppState,
+    session_id: Uuid,
+    terminal_id: Uuid,
+    data: &str,
+) -> Result<(), ApiError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let terminal = load_interactive_session(&state.db, session_id, terminal_id).await?;
+    if terminal.status != "running" {
+        return Err(bad_request(&format!(
+            "interactive terminal is {}",
+            terminal.status
+        )));
+    }
+    let shim_url = stage_shim_url(&state.db, session_id)
+        .await?
+        .ok_or_else(|| bad_request("session has no active stage"))?;
+    send_shim_interactive_input(
+        &state.http,
+        &shim_url,
+        terminal.shim_session_id,
+        ShimInteractiveInputRequest {
+            data: data.to_string(),
+        },
+    )
+    .await?;
+    touch_session(&state.db, session_id).await?;
+
+    Ok(())
+}
+
+async fn stop_interactive_terminal(
+    state: &AppState,
+    session_id: Uuid,
+    terminal_id: Uuid,
+    status: &str,
+) -> Result<InteractiveSession, ApiError> {
+    let terminal = load_interactive_session(&state.db, session_id, terminal_id).await?;
+    if terminal.status == "running" {
+        if let Some(shim_url) = stage_shim_url(&state.db, session_id).await? {
+            if let Err(error) =
+                stop_shim_interactive_session(&state.http, &shim_url, terminal.shim_session_id)
+                    .await
+            {
+                tracing::warn!(
+                    ?error,
+                    %session_id,
+                    %terminal_id,
+                    "failed to stop shim interactive session"
+                );
+            }
+        }
+    }
+
+    let terminal = update_interactive_status(&state.db, terminal_id, status).await?;
+    push_event(
+        &state.db,
+        session_id,
+        "interactive",
+        &format!("Interactive terminal {status}: {}", terminal.command),
+    )
+    .await?;
+    Ok(terminal)
+}
+
+async fn stop_session_interactive_terminals(
+    state: &AppState,
+    session_id: Uuid,
+    status: &str,
+) -> Result<(), ApiError> {
+    let terminals = load_interactive_sessions(&state.db, session_id).await?;
+    for terminal in terminals
+        .into_iter()
+        .filter(|terminal| terminal.status == "running")
+    {
+        if let Err(error) = stop_interactive_terminal(state, session_id, terminal.id, status).await
+        {
+            tracing::warn!(
+                ?error,
+                %session_id,
+                terminal_id = %terminal.id,
+                "failed to stop interactive terminal during session teardown"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn spawn_interactive_output_poller(
+    state: AppState,
+    session_id: Uuid,
+    terminal_id: Uuid,
+    shim_session_id: Uuid,
+    cursor: i64,
+    tx: mpsc::UnboundedSender<SessionWsUpdate>,
+    request_id: String,
+) {
+    tokio::spawn(async move {
+        let Some(shim_url) = stage_shim_url(&state.db, session_id).await.ok().flatten() else {
+            let _ = tx.send(SessionWsUpdate::InteractiveError(SessionInteractiveError {
+                kind: "interactive_error",
+                request_id,
+                error: "session has no active stage".to_string(),
+                server_time: Utc::now(),
+            }));
+            return;
+        };
+        let mut cursor = cursor.max(0) as u64;
+        loop {
+            let output = match fetch_shim_interactive_output(
+                &state.http,
+                &shim_url,
+                shim_session_id,
+                cursor,
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = tx.send(SessionWsUpdate::InteractiveError(SessionInteractiveError {
+                        kind: "interactive_error",
+                        request_id,
+                        error: api_error_message(&error).to_string(),
+                        server_time: Utc::now(),
+                    }));
+                    return;
+                }
+            };
+
+            for frame in output.frames {
+                cursor = frame.cursor;
+                let db_cursor = match i64::try_from(frame.cursor) {
+                    Ok(cursor) => cursor,
+                    Err(_) => continue,
+                };
+                if let Err(error) =
+                    record_interactive_frame(&state.db, terminal_id, db_cursor, &frame).await
+                {
+                    tracing::warn!(
+                        ?error,
+                        %session_id,
+                        %terminal_id,
+                        cursor = db_cursor,
+                        "failed to record interactive transcript frame"
+                    );
+                }
+                if tx
+                    .send(SessionWsUpdate::InteractiveOutput(
+                        SessionInteractiveOutput {
+                            kind: "interactive_output",
+                            terminal_id,
+                            cursor: db_cursor,
+                            stream: frame.stream,
+                            data: frame.data,
+                            time: frame.time,
+                            server_time: Utc::now(),
+                        },
+                    ))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            cursor = cursor.max(output.cursor);
+
+            if output.status != "running" {
+                if let Err(error) =
+                    update_interactive_status(&state.db, terminal_id, &output.status).await
+                {
+                    tracing::warn!(
+                        ?error,
+                        %session_id,
+                        %terminal_id,
+                        status = %output.status,
+                        "failed to record terminal final status"
+                    );
+                }
+                let _ = tx.send(SessionWsUpdate::InteractiveStopped(
+                    SessionInteractiveStopped {
+                        kind: "interactive_stopped",
+                        request_id,
+                        terminal_id,
+                        status: output.status,
+                        server_time: Utc::now(),
+                    },
+                ));
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+}
+
+async fn start_shim_interactive_session(
+    http: &Client,
+    shim_url: &str,
+    payload: ShimInteractiveCreateRequest,
+) -> Result<ShimInteractiveSessionResponse, ApiError> {
+    let url = format!(
+        "{}/mcp/interactive/sessions",
+        shim_url.trim_end_matches('/')
+    );
+    let response = http
+        .post(url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
+    parse_shim_json_response(response, "stage Shim rejected interactive start").await
+}
+
+async fn send_shim_interactive_input(
+    http: &Client,
+    shim_url: &str,
+    shim_session_id: Uuid,
+    payload: ShimInteractiveInputRequest,
+) -> Result<(), ApiError> {
+    let url = format!(
+        "{}/mcp/interactive/sessions/{}/input",
+        shim_url.trim_end_matches('/'),
+        shim_session_id
+    );
+    let response = http
+        .post(url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("failed to read response body: {error}"));
+        Err(bad_gateway(&format!(
+            "stage Shim rejected interactive input: {status}; {body}"
+        )))
+    }
+}
+
+async fn fetch_shim_interactive_output(
+    http: &Client,
+    shim_url: &str,
+    shim_session_id: Uuid,
+    cursor: u64,
+) -> Result<ShimInteractiveOutputResponse, ApiError> {
+    let url = format!(
+        "{}/mcp/interactive/sessions/{}/output?cursor={}",
+        shim_url.trim_end_matches('/'),
+        shim_session_id,
+        cursor
+    );
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
+    parse_shim_json_response(response, "stage Shim rejected interactive output request").await
+}
+
+async fn stop_shim_interactive_session(
+    http: &Client,
+    shim_url: &str,
+    shim_session_id: Uuid,
+) -> Result<ShimInteractiveSessionResponse, ApiError> {
+    let url = format!(
+        "{}/mcp/interactive/sessions/{}",
+        shim_url.trim_end_matches('/'),
+        shim_session_id
+    );
+    let response = http
+        .delete(url)
+        .send()
+        .await
+        .map_err(|error| bad_gateway(&format!("failed to reach stage Shim: {error}")))?;
+    parse_shim_json_response(response, "stage Shim rejected interactive stop").await
+}
+
+async fn parse_shim_json_response<T: for<'de> Deserialize<'de>>(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<T, ApiError> {
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|error| format!("failed to read response body: {error}"));
+        return Err(bad_gateway(&format!("{context}: {status}; {body}")));
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| bad_gateway(&format!("invalid stage Shim response: {error}")))
+}
+
+fn interactive_command_rejection_reason(command: &str) -> Option<&'static str> {
+    if command.chars().count() > 400 {
+        return Some("interactive command was too long");
+    }
+    if let Some(reason) = agent_command_rejection_reason(command) {
+        return Some(reason);
+    }
+    let normalized = command.to_ascii_lowercase();
+    let blocked = [
+        "nc -l",
+        "netcat -l",
+        "ncat -l",
+        "socat",
+        "multi/handler",
+        "reverse_tcp",
+        "bind_tcp",
+        "python -m http.server",
+        "php -s ",
+    ];
+    if blocked.iter().any(|needle| normalized.contains(needle)) {
+        Some("blocked interactive listener or reverse-shell workflow")
+    } else {
+        None
+    }
+}
+
 async fn recent_events(
     db: &PgPool,
     session_id: Uuid,
@@ -3366,6 +4911,258 @@ async fn recent_events(
     .map_err(internal_error)?;
     events.reverse();
     Ok(events)
+}
+
+async fn conversation_messages(
+    db: &PgPool,
+    session_id: Uuid,
+) -> Result<Vec<ConversationMessage>, ApiError> {
+    sqlx::query_as::<_, ConversationMessage>(
+        r#"
+        SELECT id, session_id, role, content, created_at
+        FROM agent_conversation_messages
+        WHERE session_id = $1
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .map_err(internal_error)
+}
+
+async fn recent_conversation_messages(
+    db: &PgPool,
+    session_id: Uuid,
+    limit: i64,
+) -> Result<Vec<ConversationMessage>, ApiError> {
+    let mut messages = sqlx::query_as::<_, ConversationMessage>(
+        r#"
+        SELECT id, session_id, role, content, created_at
+        FROM agent_conversation_messages
+        WHERE session_id = $1
+        ORDER BY created_at DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(session_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(internal_error)?;
+    messages.reverse();
+    Ok(messages)
+}
+
+async fn push_conversation_message(
+    db: &PgPool,
+    session_id: Uuid,
+    role: &str,
+    content: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        r#"
+        INSERT INTO agent_conversation_messages (id, session_id, role, content, created_at)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(session_id)
+    .bind(role)
+    .bind(content)
+    .bind(Utc::now())
+    .execute(db)
+    .await
+    .map_err(internal_error)?;
+
+    Ok(())
+}
+
+async fn load_interactive_sessions(
+    db: &PgPool,
+    session_id: Uuid,
+) -> Result<Vec<InteractiveSession>, ApiError> {
+    sqlx::query_as::<_, InteractiveSession>(
+        r#"
+        SELECT id, session_id, shim_session_id, command, purpose, status, created_at, updated_at, closed_at
+        FROM interactive_sessions
+        WHERE session_id = $1
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .map_err(internal_error)
+}
+
+async fn load_interactive_session(
+    db: &PgPool,
+    session_id: Uuid,
+    terminal_id: Uuid,
+) -> Result<InteractiveSession, ApiError> {
+    sqlx::query_as::<_, InteractiveSession>(
+        r#"
+        SELECT id, session_id, shim_session_id, command, purpose, status, created_at, updated_at, closed_at
+        FROM interactive_sessions
+        WHERE id = $1 AND session_id = $2
+        "#,
+    )
+    .bind(terminal_id)
+    .bind(session_id)
+    .fetch_optional(db)
+    .await
+    .map_err(internal_error)?
+    .ok_or_else(|| not_found("interactive terminal not found"))
+}
+
+async fn ensure_interactive_session_belongs_to_session(
+    db: &PgPool,
+    session_id: Uuid,
+    terminal_id: Uuid,
+) -> Result<(), ApiError> {
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM interactive_sessions WHERE id = $1 AND session_id = $2)",
+    )
+    .bind(terminal_id)
+    .bind(session_id)
+    .fetch_one(db)
+    .await
+    .map_err(internal_error)?;
+    if exists {
+        Ok(())
+    } else {
+        Err(not_found("interactive terminal not found"))
+    }
+}
+
+async fn update_interactive_status(
+    db: &PgPool,
+    terminal_id: Uuid,
+    status: &str,
+) -> Result<InteractiveSession, ApiError> {
+    let closed_at = if status == "running" {
+        None
+    } else {
+        Some(Utc::now())
+    };
+    sqlx::query_as::<_, InteractiveSession>(
+        r#"
+        UPDATE interactive_sessions
+        SET status = $1,
+            updated_at = $2,
+            closed_at = COALESCE($3, closed_at)
+        WHERE id = $4
+        RETURNING id, session_id, shim_session_id, command, purpose, status, created_at, updated_at, closed_at
+        "#,
+    )
+    .bind(status)
+    .bind(Utc::now())
+    .bind(closed_at)
+    .bind(terminal_id)
+    .fetch_one(db)
+    .await
+    .map_err(internal_error)
+}
+
+async fn interactive_transcript_after(
+    db: &PgPool,
+    terminal_id: Uuid,
+    after_cursor: i64,
+    limit: i64,
+) -> Result<Vec<InteractiveTranscriptChunk>, ApiError> {
+    sqlx::query_as::<_, InteractiveTranscriptChunk>(
+        r#"
+        SELECT id, interactive_session_id, cursor, stream, data, created_at
+        FROM interactive_transcript_chunks
+        WHERE interactive_session_id = $1 AND cursor > $2
+        ORDER BY cursor ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(terminal_id)
+    .bind(after_cursor)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(internal_error)
+}
+
+async fn recent_interactive_transcript_memory(
+    db: &PgPool,
+    session_id: Uuid,
+    max_chars: usize,
+) -> Result<String, ApiError> {
+    let mut rows = sqlx::query_as::<_, InteractiveMemoryRow>(
+        r#"
+        SELECT interactive_sessions.command,
+               interactive_sessions.status,
+               interactive_transcript_chunks.cursor,
+               interactive_transcript_chunks.stream,
+               interactive_transcript_chunks.data,
+               interactive_transcript_chunks.created_at
+        FROM interactive_transcript_chunks
+        JOIN interactive_sessions
+          ON interactive_sessions.id = interactive_transcript_chunks.interactive_session_id
+        WHERE interactive_sessions.session_id = $1
+        ORDER BY interactive_transcript_chunks.created_at DESC,
+                 interactive_transcript_chunks.cursor DESC
+        LIMIT 80
+        "#,
+    )
+    .bind(session_id)
+    .fetch_all(db)
+    .await
+    .map_err(internal_error)?;
+    rows.reverse();
+
+    let memory = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{} [{}:{}:{}:{}] {}",
+                row.created_at,
+                row.command,
+                row.status,
+                row.stream,
+                row.cursor,
+                row.data.trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if memory.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(truncate_chars(&memory, max_chars))
+    }
+}
+
+async fn record_interactive_frame(
+    db: &PgPool,
+    terminal_id: Uuid,
+    cursor: i64,
+    frame: &ShimInteractiveFrame,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        r#"
+        INSERT INTO interactive_transcript_chunks
+            (id, interactive_session_id, cursor, stream, data, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (interactive_session_id, cursor) DO NOTHING
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(terminal_id)
+    .bind(cursor)
+    .bind(&frame.stream)
+    .bind(&frame.data)
+    .bind(frame.time)
+    .execute(db)
+    .await
+    .map_err(internal_error)?;
+
+    Ok(())
 }
 
 async fn admin_list_sessions(
@@ -3466,6 +5263,7 @@ async fn admin_terminate_stage(
         .map_err(internal_error)?
         .ok_or_else(|| not_found("stage not found"))?;
 
+    stop_session_interactive_terminals(&state, session_id, "terminated").await?;
     if let Some(shim_url) = stage_shim_url(&state.db, session_id).await? {
         if let Err(error) = disconnect_stage_tunnel(&state.http, &shim_url).await {
             tracing::warn!(?error, %stage_id, "failed to disconnect stage tunnel");
@@ -3802,6 +5600,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_markdown_fenced_llm_answer_json() {
+        let content = "```json\n{\"answer\":\"Observed SSH on the target.\"}\n```";
+        let answer = parse_llm_answer(content).expect("valid fenced answer JSON");
+
+        assert_eq!(answer, "Observed SSH on the target.");
+    }
+
+    #[test]
     fn falls_back_to_no_command_answer_for_non_json_llm_text() {
         let plan = parse_llm_plan("I can summarize this, but I did not emit JSON.")
             .expect("fallback plan should be returned");
@@ -3898,5 +5704,107 @@ mod tests {
 
         assert!(command.starts_with("timeout --kill-after=2s 30s sh -lc "));
         assert!(command.contains("'\"'\"'http://10.0.0.5'\"'\"'"));
+    }
+
+    #[test]
+    fn records_recent_completed_agent_commands_from_observations() {
+        let event = SessionEvent {
+            id: Uuid::nil(),
+            session_id: Uuid::nil(),
+            kind: "agent_observation".to_string(),
+            message: "Command observation\ncommand: ip route show\npurpose: test\nstatus: completed\nexit_code: 0\n".to_string(),
+            created_at: Utc::now(),
+        };
+
+        let completed = recent_completed_agent_commands(&[event]);
+
+        assert!(completed.contains("ip route show"));
+    }
+
+    #[test]
+    fn formats_agent_command_result_observation_with_limited_output() {
+        let planned = AgentPlannedCommand {
+            command: "nmap -Pn -sV 10.8.0.5".to_string(),
+            purpose: "Inspect exposed services".to_string(),
+        };
+        let result = AgentCommandResponse {
+            accepted: true,
+            exit_code: Some(0),
+            stdout: "open\n".repeat(1000),
+            stderr: String::new(),
+        };
+
+        let event = format_agent_command_result_event(&planned, &result);
+
+        assert!(event.contains("command: nmap -Pn -sV 10.8.0.5"));
+        assert!(event.contains("status: completed"));
+        assert!(event.len() < 5000);
+    }
+
+    #[test]
+    fn builds_chat_style_llm_messages_with_prior_conversation() {
+        let session = Session {
+            id: Uuid::nil(),
+            owner_id: Uuid::nil(),
+            name: "assessment".to_string(),
+            target_ip: Some("10.8.0.5".to_string()),
+            status: "active".to_string(),
+            tunnel: None,
+            stage: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let conversation = vec![
+            ConversationMessage {
+                id: Uuid::nil(),
+                session_id: Uuid::nil(),
+                role: "user".to_string(),
+                content: "What is exposed?".to_string(),
+                created_at: Utc::now(),
+            },
+            ConversationMessage {
+                id: Uuid::nil(),
+                session_id: Uuid::nil(),
+                role: "assistant".to_string(),
+                content: "SSH appears reachable.".to_string(),
+                created_at: Utc::now(),
+            },
+        ];
+
+        let messages = agent_chat_messages(
+            &session,
+            &[],
+            &conversation,
+            "telnet banner showed SSH-2.0",
+            "Check HTTP next.",
+        );
+
+        assert_eq!(messages[0].role, "system");
+        assert!(messages.iter().any(|message| message.role == "assistant"
+            && message.content.contains("SSH appears reachable")));
+        assert!(
+            messages
+                .last()
+                .expect("current task message")
+                .content
+                .contains("Check HTTP next.")
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("telnet banner showed SSH-2.0"))
+        );
+    }
+
+    #[test]
+    fn rejects_interactive_listener_commands() {
+        assert_eq!(
+            interactive_command_rejection_reason("nc -l -p 4444"),
+            Some("blocked by orchestrator agent policy")
+        );
+        assert_eq!(
+            interactive_command_rejection_reason("msfconsole -q -x 'use exploit/multi/handler'"),
+            Some("blocked interactive listener or reverse-shell workflow")
+        );
     }
 }

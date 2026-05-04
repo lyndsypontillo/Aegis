@@ -132,6 +132,7 @@ apt-get install -y \
   bash \
   sudo \
   procps \
+  util-linux \
   net-tools \
   curl
 

@@ -36,10 +36,31 @@ interface SessionEvent {
   created_at: string;
 }
 
+interface ConversationMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  created_at: string;
+}
+
+interface InteractiveTerminal {
+  id: string;
+  session_id: string;
+  shim_session_id: string;
+  command: string;
+  purpose: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
 interface SessionRealtimeSnapshot {
   kind: 'snapshot';
   session: Session;
   events: SessionEvent[];
+  messages: ConversationMessage[];
+  interactive_sessions: InteractiveTerminal[];
   server_time: string;
 }
 
@@ -56,6 +77,18 @@ type SessionRealtimeMessage =
     }
   | { kind: 'agent_result'; request_id: string; result: AgentTurnResult; server_time: string }
   | { kind: 'agent_error'; request_id: string; error: string; server_time: string }
+  | { kind: 'interactive_started'; request_id: string; terminal: InteractiveTerminal; server_time: string }
+  | {
+      kind: 'interactive_output';
+      terminal_id: string;
+      cursor: number;
+      stream: string;
+      data: string;
+      time: string;
+      server_time: string;
+    }
+  | { kind: 'interactive_stopped'; request_id: string; terminal_id: string; status: string; server_time: string }
+  | { kind: 'interactive_error'; request_id: string; error: string; server_time: string }
   | { kind: 'error'; error: string; server_time?: string };
 
 interface User {
@@ -124,6 +157,12 @@ const adminUsers = ref<User[]>([]);
 const selectedSessionId = ref<string | null>(null);
 const events = ref<SessionEvent[]>([]);
 const messages = ref<ChatMessage[]>([]);
+const interactiveTerminals = ref<InteractiveTerminal[]>([]);
+const activeTerminalId = ref<string | null>(null);
+const terminalCommand = ref('');
+const terminalInput = ref('');
+const terminalOutput = ref<Record<string, string>>({});
+const attachedTerminalIds = ref<Set<string>>(new Set());
 const error = ref<string | null>(null);
 const loading = ref(false);
 const provisioning = ref(false);
@@ -148,6 +187,8 @@ const staleChatStage = computed(() => {
 const activeChatSession = computed(() => selectedSession.value?.status === 'active' && !staleChatStage.value);
 const resumableChatSession = computed(() => ['paused', 'failed'].includes(selectedSession.value?.status ?? '') || staleChatStage.value);
 const canCreateAssessment = computed(() => sessionName.value.trim() && targetIp.value.trim() && tunnelProfile.value.trim());
+const activeTerminal = computed(() => interactiveTerminals.value.find((terminal) => terminal.id === activeTerminalId.value) ?? null);
+const terminalCanSend = computed(() => activeChatSession.value && activeTerminal.value?.status === 'running' && terminalInput.value.length > 0);
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
@@ -196,6 +237,15 @@ function disconnectSessionSocket() {
   sessionSocket.value?.close();
   sessionSocket.value = null;
   sessionSocketSessionId.value = null;
+}
+
+function resetInteractiveState() {
+  interactiveTerminals.value = [];
+  activeTerminalId.value = null;
+  terminalCommand.value = '';
+  terminalInput.value = '';
+  terminalOutput.value = {};
+  attachedTerminalIds.value = new Set();
 }
 
 function connectSessionSocket(sessionId: string) {
@@ -258,6 +308,22 @@ async function handleSessionSocketMessage(event: MessageEvent) {
             pendingAgentRequestId.value = null;
             thinkingStatus.value = '';
           }
+          return;
+        case 'interactive_started':
+          upsertInteractiveTerminal(message.terminal);
+          activeTerminalId.value = message.terminal.id;
+          terminalOutput.value[message.terminal.id] = terminalOutput.value[message.terminal.id] ?? '';
+          attachedTerminalIds.value.add(message.terminal.id);
+          return;
+        case 'interactive_output':
+          appendTerminalOutput(message.terminal_id, message.data);
+          await scrollChat();
+          return;
+        case 'interactive_stopped':
+          updateTerminalStatus(message.terminal_id, message.status);
+          return;
+        case 'interactive_error':
+          error.value = message.error;
           return;
         case 'error':
           error.value = message.error;
@@ -354,6 +420,14 @@ async function applySessionSnapshot(snapshot: SessionRealtimeSnapshot) {
   upsertSession(snapshot.session);
   if (selectedSessionId.value === snapshot.session.id) {
     events.value = snapshot.events;
+    interactiveTerminals.value = snapshot.interactive_sessions ?? [];
+    if (!activeTerminalId.value && interactiveTerminals.value.length > 0) {
+      activeTerminalId.value = interactiveTerminals.value[interactiveTerminals.value.length - 1].id;
+    }
+    attachRunningTerminals();
+    if (!pendingAgentRequestId.value && snapshot.messages) {
+      messages.value = snapshot.messages.map(conversationMessageToChat);
+    }
   }
 
   if (pendingInitialAssessmentSessionId.value !== snapshot.session.id) {
@@ -378,6 +452,15 @@ async function applySessionSnapshot(snapshot: SessionRealtimeSnapshot) {
   }
 }
 
+function conversationMessageToChat(message: ConversationMessage): ChatMessage {
+  return {
+    id: message.id,
+    role: message.role,
+    content: message.content,
+    createdAt: message.created_at,
+  } as ChatMessage;
+}
+
 function matchesTerminalStartupStatus(status: SessionStatus) {
   return ['failed', 'terminated', 'paused', 'completed'].includes(status);
 }
@@ -388,6 +471,7 @@ async function refreshSessions() {
     selectedSessionId.value = sessions.value[0].id;
   }
   await refreshEvents();
+  await refreshMessages();
 }
 
 async function refreshAdmin() {
@@ -405,6 +489,15 @@ async function refreshEvents() {
     return;
   }
   events.value = await request<SessionEvent[]>(`/api/sessions/${selectedSessionId.value}/events`);
+}
+
+async function refreshMessages() {
+  if (!selectedSessionId.value) {
+    messages.value = [];
+    return;
+  }
+  const stored = await request<ConversationMessage[]>(`/api/sessions/${selectedSessionId.value}/messages`);
+  messages.value = stored.map(conversationMessageToChat);
 }
 
 async function run(action: () => Promise<void>) {
@@ -444,6 +537,7 @@ function logout() {
   selectedSessionId.value = null;
   events.value = [];
   messages.value = [];
+  resetInteractiveState();
   pendingInitialAssessmentSessionId.value = null;
   pendingAgentRequestId.value = null;
   provisioning.value = false;
@@ -459,6 +553,7 @@ function newAssessment() {
   selectedSessionId.value = null;
   events.value = [];
   messages.value = [];
+  resetInteractiveState();
   pendingInitialAssessmentSessionId.value = null;
   pendingAgentRequestId.value = null;
   provisioning.value = false;
@@ -483,6 +578,7 @@ async function startAssessment() {
   provisioning.value = true;
   error.value = null;
   messages.value = [];
+  resetInteractiveState();
   pendingAgentRequestId.value = null;
   runningAgent.value = false;
   thinkingStatus.value = '';
@@ -541,6 +637,7 @@ async function resumeSession() {
   const sessionId = selectedSessionId.value;
   try {
     pendingInitialAssessmentSessionId.value = sessionId;
+    resetInteractiveState();
     connectSessionSocket(sessionId);
     addSystemMessage('Resuming the stage with a fresh VM.');
     upsertSession(await request<Session>(`/api/sessions/${sessionId}/resume`, { method: 'POST' }));
@@ -611,6 +708,92 @@ function commandOutput(result: CommandResult | null | undefined) {
   return parts.length ? parts.join('\n') : 'no output';
 }
 
+function upsertInteractiveTerminal(updated: InteractiveTerminal) {
+  const index = interactiveTerminals.value.findIndex((terminal) => terminal.id === updated.id);
+  if (index === -1) {
+    interactiveTerminals.value.push(updated);
+    return;
+  }
+  interactiveTerminals.value[index] = updated;
+}
+
+function updateTerminalStatus(terminalId: string, status: string) {
+  const terminal = interactiveTerminals.value.find((item) => item.id === terminalId);
+  if (terminal) {
+    terminal.status = status;
+  }
+}
+
+function appendTerminalOutput(terminalId: string, data: string) {
+  const current = terminalOutput.value[terminalId] ?? '';
+  const next = `${current}${data}`;
+  terminalOutput.value[terminalId] = next.length > 120_000 ? next.slice(-120_000) : next;
+}
+
+function attachRunningTerminals() {
+  for (const terminal of interactiveTerminals.value) {
+    if (terminal.status !== 'running' || attachedTerminalIds.value.has(terminal.id)) continue;
+    attachedTerminalIds.value.add(terminal.id);
+    void sendSessionSocketMessage({
+      kind: 'interactive_attach',
+      request_id: crypto.randomUUID(),
+      terminal_id: terminal.id,
+    });
+  }
+}
+
+async function sendSessionSocketMessage(payload: unknown) {
+  if (!selectedSessionId.value) return;
+  const socket = await ensureOpenSessionSocket(selectedSessionId.value);
+  socket.send(JSON.stringify(payload));
+}
+
+async function startInteractiveTerminal() {
+  const command = terminalCommand.value.trim();
+  if (!command || !activeChatSession.value) return;
+  error.value = null;
+  try {
+    await sendSessionSocketMessage({
+      kind: 'interactive_start',
+      request_id: crypto.randomUUID(),
+      command,
+      purpose: 'Operator interactive terminal',
+    });
+    terminalCommand.value = '';
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+  }
+}
+
+async function sendTerminalInput() {
+  if (!activeTerminal.value || !terminalCanSend.value) return;
+  const data = terminalInput.value.endsWith('\n') ? terminalInput.value : `${terminalInput.value}\n`;
+  terminalInput.value = '';
+  try {
+    await sendSessionSocketMessage({
+      kind: 'interactive_input',
+      request_id: crypto.randomUUID(),
+      terminal_id: activeTerminal.value.id,
+      data,
+    });
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+  }
+}
+
+async function stopActiveTerminal() {
+  if (!activeTerminal.value) return;
+  try {
+    await sendSessionSocketMessage({
+      kind: 'interactive_stop',
+      request_id: crypto.randomUUID(),
+      terminal_id: activeTerminal.value.id,
+    });
+  } catch (caught) {
+    error.value = caught instanceof Error ? caught.message : 'Unexpected error';
+  }
+}
+
 async function scrollChat() {
   await nextTick();
   if (chatScroll.value) {
@@ -621,12 +804,14 @@ async function scrollChat() {
 async function selectSession(sessionId: string) {
   selectedSessionId.value = sessionId;
   messages.value = [];
+  resetInteractiveState();
   pendingAgentRequestId.value = null;
   runningAgent.value = false;
   thinkingStatus.value = '';
   thinkingCommands.value = [];
   connectSessionSocket(sessionId);
   await refreshEvents();
+  await refreshMessages();
 }
 
 async function createAdminUser() {
@@ -806,6 +991,44 @@ onBeforeUnmount(() => {
             </div>
           </article>
         </div>
+
+        <section class="terminal-workbench" v-if="activeChatSession">
+          <div class="terminal-launch">
+            <input
+              v-model="terminalCommand"
+              placeholder="telnet 10.8.0.25 23"
+              @keydown.enter.prevent="startInteractiveTerminal"
+            />
+            <button :disabled="!terminalCommand.trim()" @click="startInteractiveTerminal">Start terminal</button>
+          </div>
+
+          <div v-if="interactiveTerminals.length" class="terminal-console">
+            <div class="terminal-tabs">
+              <button
+                v-for="terminal in interactiveTerminals"
+                :key="terminal.id"
+                :class="{ active: terminal.id === activeTerminalId }"
+                @click="activeTerminalId = terminal.id"
+              >
+                {{ terminal.command }}
+                <span>{{ terminal.status }}</span>
+              </button>
+              <button class="danger" :disabled="!activeTerminal || activeTerminal.status !== 'running'" @click="stopActiveTerminal">
+                Stop
+              </button>
+            </div>
+            <pre class="terminal-output">{{ terminalOutput[activeTerminalId ?? ''] || 'waiting for terminal output' }}</pre>
+            <div class="terminal-input">
+              <input
+                v-model="terminalInput"
+                :disabled="!activeTerminal || activeTerminal.status !== 'running'"
+                placeholder="send input"
+                @keydown.enter.prevent="sendTerminalInput"
+              />
+              <button :disabled="!terminalCanSend" @click="sendTerminalInput">Send</button>
+            </div>
+          </div>
+        </section>
 
         <form class="composer" @submit.prevent="sendComposer">
           <textarea

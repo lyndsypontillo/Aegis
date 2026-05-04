@@ -25,6 +25,7 @@ flowchart TD
 - Each stage runs a Shim service inside a Firecracker VM.
 - OpenVPN runs inside the Kali Stage, managed by the Shim. The Orchestrator stores tunnel metadata and sends tunnel material to the Shim, but it does not run OpenVPN locally.
 - The LLM returns a structured command plan. The Orchestrator policy-checks it, executes allowed commands through the Shim, and records events.
+- Bounded one-shot command output is recorded as agent observations and fed back into later LLM turns. Interactive tools require a separate PTY-backed workflow; see `docs/interactive-commands.md`.
 - OpenVPN is the first tunnel type; the data model keeps tunnel type extensible.
 
 ## MVP Flow

@@ -1,19 +1,25 @@
-use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, env, fs, net::SocketAddr, path::PathBuf, process::Stdio, sync::Arc,
+    time::Duration,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
+    sync::{Mutex, RwLock},
+};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
@@ -29,6 +35,7 @@ struct ShimState {
     openvpn_log_path: PathBuf,
     started_at: DateTime<Utc>,
     tunnel: Arc<RwLock<TunnelState>>,
+    interactive: Arc<RwLock<HashMap<Uuid, Arc<Mutex<InteractiveRuntime>>>>>,
 }
 
 #[derive(Clone)]
@@ -73,6 +80,24 @@ struct ShellRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct InteractiveCreateRequest {
+    command: String,
+    purpose: Option<String>,
+    timeout_seconds: Option<u64>,
+    idle_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractiveInputRequest {
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractiveOutputQuery {
+    cursor: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ConnectTunnelRequest {
     display_name: String,
     openvpn_profile: String,
@@ -94,10 +119,55 @@ struct ShellResponse {
     stderr: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct InteractiveSessionResponse {
+    id: Uuid,
+    command: String,
+    purpose: String,
+    status: String,
+    started_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InteractiveFrame {
+    cursor: u64,
+    stream: String,
+    data: String,
+    time: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct InteractiveOutputResponse {
+    cursor: u64,
+    status: String,
+    frames: Vec<InteractiveFrame>,
+}
+
+struct InteractiveRuntime {
+    id: Uuid,
+    command: String,
+    purpose: String,
+    status: String,
+    started_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    last_activity_at: DateTime<Utc>,
+    timeout_seconds: u64,
+    idle_timeout_seconds: u64,
+    next_cursor: u64,
+    frames: Vec<InteractiveFrame>,
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorResponse {
     error: String,
 }
+
+const MAX_INTERACTIVE_TIMEOUT_SECONDS: u64 = 3600;
+const MAX_INTERACTIVE_IDLE_SECONDS: u64 = 900;
+const MAX_INTERACTIVE_FRAMES: usize = 2000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -138,6 +208,7 @@ async fn main() -> anyhow::Result<()> {
             connected_at: None,
             last_error: None,
         })),
+        interactive: Arc::new(RwLock::new(HashMap::new())),
     };
 
     let app = Router::new()
@@ -146,6 +217,22 @@ async fn main() -> anyhow::Result<()> {
         .route("/tunnel/disconnect", post(disconnect_tunnel))
         .route("/mcp/tools", get(list_tools))
         .route("/mcp/shell", post(shell))
+        .route(
+            "/mcp/interactive/sessions",
+            get(list_interactive_sessions).post(create_interactive_session),
+        )
+        .route(
+            "/mcp/interactive/sessions/{session_id}",
+            get(get_interactive_session).delete(stop_interactive_session),
+        )
+        .route(
+            "/mcp/interactive/sessions/{session_id}/input",
+            post(interactive_input),
+        )
+        .route(
+            "/mcp/interactive/sessions/{session_id}/output",
+            get(interactive_output),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -463,11 +550,415 @@ async fn list_tools() -> Json<Vec<ToolDescriptor>> {
             requires_policy_check: true,
         },
         ToolDescriptor {
+            name: "interactive",
+            description: "Run a bounded PTY-backed interactive command inside the stage VM",
+            requires_policy_check: true,
+        },
+        ToolDescriptor {
             name: "health",
             description: "Report stage and tunnel health",
             requires_policy_check: false,
         },
     ])
+}
+
+async fn list_interactive_sessions(
+    State(state): State<ShimState>,
+) -> Result<Json<Vec<InteractiveSessionResponse>>, (StatusCode, Json<ErrorResponse>)> {
+    let sessions = state.interactive.read().await;
+    let runtimes = sessions.values().cloned().collect::<Vec<_>>();
+    drop(sessions);
+
+    let mut responses = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let mut runtime = runtime.lock().await;
+        refresh_interactive_status(&mut runtime);
+        responses.push(interactive_response(&runtime));
+    }
+
+    Ok(Json(responses))
+}
+
+async fn get_interactive_session(
+    State(state): State<ShimState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<InteractiveSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let runtime = interactive_runtime(&state, session_id).await?;
+    let mut runtime = runtime.lock().await;
+    refresh_interactive_status(&mut runtime);
+
+    Ok(Json(interactive_response(&runtime)))
+}
+
+async fn create_interactive_session(
+    State(state): State<ShimState>,
+    Json(payload): Json<InteractiveCreateRequest>,
+) -> Result<Json<InteractiveSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if !state.shell_enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error:
+                    "shell execution is disabled; set AEGIS_ENABLE_SHELL=1 for local development"
+                        .to_string(),
+            }),
+        ));
+    }
+
+    let command = payload.command.trim().to_string();
+    if command.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "interactive command cannot be empty".to_string(),
+            }),
+        ));
+    }
+    if is_blocked_command(&command) || is_blocked_interactive_command(&command) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "interactive command blocked by shim policy".to_string(),
+            }),
+        ));
+    }
+
+    let timeout_seconds = payload
+        .timeout_seconds
+        .unwrap_or(900)
+        .clamp(5, MAX_INTERACTIVE_TIMEOUT_SECONDS);
+    let idle_timeout_seconds = payload
+        .idle_timeout_seconds
+        .unwrap_or(180)
+        .clamp(5, MAX_INTERACTIVE_IDLE_SECONDS);
+    let purpose = payload
+        .purpose
+        .as_deref()
+        .unwrap_or("Interactive operator command")
+        .trim()
+        .to_string();
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let mut child = spawn_interactive_command(&command).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: format!("failed to start interactive command: {error}"),
+            }),
+        )
+    })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let runtime = Arc::new(Mutex::new(InteractiveRuntime {
+        id,
+        command: command.clone(),
+        purpose,
+        status: "running".to_string(),
+        started_at: now,
+        updated_at: now,
+        last_activity_at: now,
+        timeout_seconds,
+        idle_timeout_seconds,
+        next_cursor: 1,
+        frames: Vec::new(),
+        stdin,
+        child,
+    }));
+
+    {
+        let mut sessions = state.interactive.write().await;
+        sessions.insert(id, runtime.clone());
+    }
+
+    if let Some(stdout) = stdout {
+        tokio::spawn(read_interactive_stream(runtime.clone(), "pty", stdout));
+    }
+    if let Some(stderr) = stderr {
+        tokio::spawn(read_interactive_stream(runtime.clone(), "stderr", stderr));
+    }
+    tokio::spawn(watch_interactive_timeout(runtime.clone()));
+
+    tracing::info!(
+        %id,
+        command,
+        timeout_seconds,
+        idle_timeout_seconds,
+        "interactive command started"
+    );
+    let runtime = runtime.lock().await;
+    Ok(Json(interactive_response(&runtime)))
+}
+
+async fn interactive_input(
+    State(state): State<ShimState>,
+    Path(session_id): Path<Uuid>,
+    Json(payload): Json<InteractiveInputRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    if payload.data.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let runtime = interactive_runtime(&state, session_id).await?;
+    let mut runtime = runtime.lock().await;
+    refresh_interactive_status(&mut runtime);
+    if runtime.status != "running" {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!("interactive session is {}", runtime.status),
+            }),
+        ));
+    }
+
+    if let Some(stdin) = &mut runtime.stdin {
+        stdin
+            .write_all(payload.data.as_bytes())
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("failed to write interactive input: {error}"),
+                    }),
+                )
+            })?;
+        runtime.last_activity_at = Utc::now();
+        runtime.updated_at = runtime.last_activity_at;
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "interactive stdin is closed".to_string(),
+            }),
+        ))
+    }
+}
+
+async fn interactive_output(
+    State(state): State<ShimState>,
+    Path(session_id): Path<Uuid>,
+    Query(query): Query<InteractiveOutputQuery>,
+) -> Result<Json<InteractiveOutputResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let runtime = interactive_runtime(&state, session_id).await?;
+    let mut runtime = runtime.lock().await;
+    refresh_interactive_status(&mut runtime);
+    let cursor = query.cursor.unwrap_or(0);
+    let frames = runtime
+        .frames
+        .iter()
+        .filter(|frame| frame.cursor > cursor)
+        .cloned()
+        .collect::<Vec<_>>();
+    let latest_cursor = runtime
+        .frames
+        .last()
+        .map(|frame| frame.cursor)
+        .unwrap_or(cursor);
+
+    Ok(Json(InteractiveOutputResponse {
+        cursor: latest_cursor,
+        status: runtime.status.clone(),
+        frames,
+    }))
+}
+
+async fn stop_interactive_session(
+    State(state): State<ShimState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<InteractiveSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let runtime = interactive_runtime(&state, session_id).await?;
+    let mut runtime = runtime.lock().await;
+    stop_interactive_runtime(&mut runtime, "stopped").await;
+
+    Ok(Json(interactive_response(&runtime)))
+}
+
+async fn interactive_runtime(
+    state: &ShimState,
+    session_id: Uuid,
+) -> Result<Arc<Mutex<InteractiveRuntime>>, (StatusCode, Json<ErrorResponse>)> {
+    state
+        .interactive
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "interactive session not found".to_string(),
+                }),
+            )
+        })
+}
+
+fn interactive_response(runtime: &InteractiveRuntime) -> InteractiveSessionResponse {
+    InteractiveSessionResponse {
+        id: runtime.id,
+        command: runtime.command.clone(),
+        purpose: runtime.purpose.clone(),
+        status: runtime.status.clone(),
+        started_at: runtime.started_at,
+        updated_at: runtime.updated_at,
+    }
+}
+
+fn spawn_interactive_command(command: &str) -> std::io::Result<Child> {
+    let mut script = Command::new("script");
+    script
+        .args(["-qfec", command, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match script.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!("script command was not found; falling back to non-PTY shell pipes");
+            let mut shell = Command::new("sh");
+            shell
+                .args(["-lc", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            shell.spawn()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn read_interactive_stream<R>(
+    runtime: Arc<Mutex<InteractiveRuntime>>,
+    stream: &'static str,
+    mut reader: R,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let read = match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => {
+                let mut runtime = runtime.lock().await;
+                push_interactive_frame(
+                    &mut runtime,
+                    "stderr",
+                    &format!("failed to read interactive {stream}: {error}\n"),
+                );
+                break;
+            }
+        };
+        let data = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let mut runtime = runtime.lock().await;
+        push_interactive_frame(&mut runtime, stream, &data);
+    }
+}
+
+async fn watch_interactive_timeout(runtime: Arc<Mutex<InteractiveRuntime>>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut runtime = runtime.lock().await;
+        refresh_interactive_status(&mut runtime);
+        if runtime.status != "running" {
+            return;
+        }
+
+        let now = Utc::now();
+        let runtime_age = (now - runtime.started_at).num_seconds().max(0) as u64;
+        let idle_age = (now - runtime.last_activity_at).num_seconds().max(0) as u64;
+        if runtime_age >= runtime.timeout_seconds {
+            let timeout_seconds = runtime.timeout_seconds;
+            push_interactive_frame(
+                &mut runtime,
+                "stderr",
+                &format!("\ninteractive command timed out after {timeout_seconds}s\n"),
+            );
+            stop_interactive_runtime(&mut runtime, "timed_out").await;
+            return;
+        }
+        if idle_age >= runtime.idle_timeout_seconds {
+            let idle_timeout_seconds = runtime.idle_timeout_seconds;
+            push_interactive_frame(
+                &mut runtime,
+                "stderr",
+                &format!("\ninteractive command idle timeout after {idle_timeout_seconds}s\n"),
+            );
+            stop_interactive_runtime(&mut runtime, "idle_timeout").await;
+            return;
+        }
+    }
+}
+
+fn refresh_interactive_status(runtime: &mut InteractiveRuntime) {
+    if runtime.status != "running" {
+        return;
+    }
+    match runtime.child.try_wait() {
+        Ok(Some(status)) => {
+            runtime.status = if status.success() {
+                "exited".to_string()
+            } else {
+                "failed".to_string()
+            };
+            runtime.updated_at = Utc::now();
+            push_interactive_frame(
+                runtime,
+                "stderr",
+                &format!("\ninteractive process exited with {status}\n"),
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            runtime.status = "failed".to_string();
+            runtime.updated_at = Utc::now();
+            push_interactive_frame(
+                runtime,
+                "stderr",
+                &format!("\nfailed to inspect interactive process: {error}\n"),
+            );
+        }
+    }
+}
+
+async fn stop_interactive_runtime(runtime: &mut InteractiveRuntime, status: &str) {
+    if runtime.status == "running" {
+        if let Err(error) = runtime.child.start_kill() {
+            push_interactive_frame(
+                runtime,
+                "stderr",
+                &format!("\nfailed to stop interactive process: {error}\n"),
+            );
+        }
+    }
+    runtime.status = status.to_string();
+    runtime.updated_at = Utc::now();
+    runtime.stdin = None;
+}
+
+fn push_interactive_frame(runtime: &mut InteractiveRuntime, stream: &str, data: &str) {
+    if data.is_empty() {
+        return;
+    }
+    let now = Utc::now();
+    let frame = InteractiveFrame {
+        cursor: runtime.next_cursor,
+        stream: stream.to_string(),
+        data: data.to_string(),
+        time: now,
+    };
+    runtime.next_cursor += 1;
+    runtime.frames.push(frame);
+    runtime.updated_at = now;
+    runtime.last_activity_at = now;
+    if runtime.frames.len() > MAX_INTERACTIVE_FRAMES {
+        let extra = runtime.frames.len() - MAX_INTERACTIVE_FRAMES;
+        runtime.frames.drain(0..extra);
+    }
 }
 
 async fn shell(
@@ -563,4 +1054,22 @@ fn is_blocked_command(command: &str) -> bool {
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
+}
+
+fn is_blocked_interactive_command(command: &str) -> bool {
+    let normalized = command.to_ascii_lowercase();
+    [
+        "nc -l",
+        "netcat -l",
+        "ncat -l",
+        "socat",
+        "multi/handler",
+        "reverse_tcp",
+        "bind_tcp",
+        "python -m http.server",
+        "php -s ",
+        "php -S ",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(&needle.to_ascii_lowercase()))
 }

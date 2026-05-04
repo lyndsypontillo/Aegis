@@ -119,7 +119,7 @@ The Orchestrator reads:
 - `AEGIS_LLM_PROVIDER`, default `mock`. The dev environment sets this to `openai-compatible` and starts the local DeepHat server under `devenv up`.
 - `AEGIS_LLM_BASE_URL`, default `http://127.0.0.1:8000/v1`
 - `AEGIS_LLM_DEVICE`, dev default `cuda`
-- `AEGIS_LLM_DTYPE`, dev default `float16`
+- `AEGIS_LLM_DTYPE`, dev default `auto`
 - `AEGIS_LLM_MODEL`, default `DeepHat-V1-7B`
 - `AEGIS_LLM_COMMAND`, default `scripts/deephat-agent-command.sh`
 - `AEGIS_SHIM_URL`, default `http://127.0.0.1:19090`
@@ -128,6 +128,7 @@ The Orchestrator reads:
 - `AEGIS_STAGE_KERNEL`, default `stage/kernels/vmlinux`
 - `AEGIS_STAGE_ROOTFS`, default `stage/rootfs/kali-aegis.ext4`
 - `AEGIS_SESSION_TIMEOUT_MINUTES`, default `60`
+- `AEGIS_DELETE_SESSION_DISK_ON_PAUSE`, default `true`; deletes the per-session Firecracker `rootfs.ext4` copy when a session is paused so resume starts from a fresh VM.
 
 ## LLM Runtime
 

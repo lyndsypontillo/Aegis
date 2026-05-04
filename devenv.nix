@@ -25,7 +25,9 @@ in
     AEGIS_LLM_HOST = "127.0.0.1";
     AEGIS_LLM_PORT = "8000";
     AEGIS_LLM_DEVICE = "cuda";
-    AEGIS_LLM_DTYPE = "float16";
+    AEGIS_LLM_DTYPE = "auto";
+    AEGIS_LLM_TEMPERATURE = "0";
+    AEGIS_LLM_MAX_TOKENS = "768";
     AEGIS_LLM_STARTUP_TIMEOUT = "900";
     AEGIS_LLM_MODEL = "DeepHat-V1-7B";
     AEGIS_LLM_COMMAND = "scripts/deephat-agent-command.sh";
@@ -41,6 +43,7 @@ in
     AEGIS_STAGE_WORK_DIR = ".stage-work/firecracker";
     AEGIS_MAX_STAGE_SLOTS = "1024";
     AEGIS_SESSION_TIMEOUT_MINUTES = "60";
+    AEGIS_DELETE_SESSION_DISK_ON_PAUSE = "true";
     LD_LIBRARY_PATH = lib.makeLibraryPath [
       pkgs.stdenv.cc.cc.lib
     ];

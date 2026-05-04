@@ -399,6 +399,22 @@ pre {
   background: #f0f2ef;
 }
 
+.thinking-panel {
+  width: min(760px, 100%);
+}
+
+.thinking-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.thinking-header strong {
+  color: #202124;
+  font-size: 14px;
+}
+
 .typing {
   display: flex;
   gap: 5px;

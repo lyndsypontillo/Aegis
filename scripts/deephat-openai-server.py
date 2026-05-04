@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class DeepHatServer(BaseHTTPRequestHandler):
     model = None
     tokenizer = None
+    torch = None
     model_name = "DeepHat-V1-7B"
     generate_lock = threading.Lock()
 
@@ -45,42 +46,68 @@ class DeepHatServer(BaseHTTPRequestHandler):
             tokenize=False,
             add_generation_prompt=True,
         )
-        temperature = float(payload.get("temperature", 0.1))
-        max_new_tokens = int(payload.get("max_tokens", payload.get("max_new_tokens", 384)))
+        temperature = float(payload.get("temperature", 0.0))
+        max_new_tokens = int(payload.get("max_tokens", payload.get("max_new_tokens", 768)))
         with self.generate_lock:
-            inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+            inputs = self.tokenizer([prompt], return_tensors="pt").to(self.model.device)
             prompt_tokens = inputs["input_ids"].shape[-1]
             print(
-                f"chat completion request messages={len(messages)} prompt_tokens={prompt_tokens} max_new_tokens={max_new_tokens}",
+                f"chat completion request messages={len(messages)} prompt_tokens={prompt_tokens} max_new_tokens={max_new_tokens} temperature={temperature}",
                 flush=True,
             )
             do_sample = temperature > 0
-            eos_token_ids = [token for token in [self.tokenizer.eos_token_id, self.tokenizer.convert_tokens_to_ids("<|im_end|>")] if token is not None]
+            eos_token_ids = list(
+                dict.fromkeys(
+                    token
+                    for token in [
+                        self.tokenizer.eos_token_id,
+                        self.tokenizer.convert_tokens_to_ids("<|im_end|>"),
+                    ]
+                    if token is not None
+                )
+            )
             generate_kwargs = {
                 **inputs,
                 "max_new_tokens": max_new_tokens,
                 "do_sample": do_sample,
-                "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
+                "pad_token_id": self.tokenizer.pad_token_id
+                if self.tokenizer.pad_token_id is not None
+                else self.tokenizer.eos_token_id,
                 "eos_token_id": eos_token_ids,
-                "repetition_penalty": float(payload.get("repetition_penalty", 1.05)),
+                "repetition_penalty": float(payload.get("repetition_penalty", 1.08)),
             }
             if do_sample:
                 generate_kwargs["temperature"] = temperature
                 generate_kwargs["top_p"] = float(payload.get("top_p", 0.9))
-            output = self.model.generate(
-                **generate_kwargs,
+            with self.torch.inference_mode():
+                output = self.model.generate(**generate_kwargs)
+            generated = [
+                output_ids[len(input_ids):]
+                for input_ids, output_ids in zip(inputs.input_ids, output)
+            ]
+            generated_token_count = generated[0].shape[-1]
+            final_token = generated[0][-1].item() if generated_token_count else None
+            finish_reason = (
+                "stop"
+                if final_token in eos_token_ids or generated_token_count < max_new_tokens
+                else "length"
             )
-            generated = output[0][prompt_tokens:]
-            content = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
+            content = self.tokenizer.batch_decode(generated, skip_special_tokens=True)[0].strip()
             print(
-                f"chat completion generated chars={len(content)} preview={content[:500]!r}",
+                f"chat completion generated tokens={generated_token_count} finish_reason={finish_reason} chars={len(content)} preview={content[:500]!r}",
                 flush=True,
             )
         self.respond(
             {
                 "object": "chat.completion",
                 "model": payload.get("model", self.model_name),
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": content},
+                    }
+                ],
             }
         )
 
@@ -130,7 +157,7 @@ def main():
         "float32": torch.float32,
     }
     if args.dtype == "auto":
-        dtype = torch.float16 if use_cuda else torch.float32
+        dtype = "auto"
     else:
         dtype = dtype_by_name[args.dtype]
 
@@ -141,16 +168,29 @@ def main():
         f"Loading DeepHat model from {args.model_path} with dtype={dtype}, device_map={device_map}",
         flush=True,
     )
-    DeepHatServer.model = AutoModelForCausalLM.from_pretrained(
-        args.model_path,
-        torch_dtype=dtype,
-        device_map=device_map,
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
+    model_kwargs = {
+        "dtype": dtype,
+        "device_map": device_map,
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": True,
+    }
+    try:
+        DeepHatServer.model = AutoModelForCausalLM.from_pretrained(
+            args.model_path,
+            **model_kwargs,
+        )
+    except TypeError as error:
+        if "dtype" not in str(error):
+            raise
+        model_kwargs["torch_dtype"] = model_kwargs.pop("dtype")
+        DeepHatServer.model = AutoModelForCausalLM.from_pretrained(
+            args.model_path,
+            **model_kwargs,
+        )
     if not use_cuda:
         DeepHatServer.model.to("cpu")
     DeepHatServer.model.eval()
+    DeepHatServer.torch = torch
     print("DeepHat model loaded and ready", flush=True)
 
     server = ThreadingHTTPServer((args.host, args.port), DeepHatServer)

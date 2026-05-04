@@ -30,13 +30,19 @@ def main():
         ) from error
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        torch_dtype=dtype,
-        device_map="auto" if torch.cuda.is_available() else None,
-        trust_remote_code=True,
-    )
+    model_kwargs = {
+        "dtype": "auto",
+        "device_map": "auto" if torch.cuda.is_available() else None,
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": True,
+    }
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
+    except TypeError as error:
+        if "dtype" not in str(error):
+            raise
+        model_kwargs["torch_dtype"] = model_kwargs.pop("dtype")
+        model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
     model.eval()
 
     messages = [

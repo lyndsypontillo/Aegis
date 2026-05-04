@@ -350,14 +350,25 @@ async fn shell(
         command.args(["-lc", &payload.command]);
         command
     };
+    command.kill_on_drop(true);
 
+    tracing::info!(
+        command = %payload.command,
+        timeout_seconds = timeout.as_secs(),
+        "executing shell command"
+    );
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| {
+            tracing::warn!(
+                command = %payload.command,
+                timeout_seconds = timeout.as_secs(),
+                "shell command timed out"
+            );
             (
                 StatusCode::REQUEST_TIMEOUT,
                 Json(ErrorResponse {
-                    error: "command timed out".to_string(),
+                    error: format!("command timed out after {}s", timeout.as_secs()),
                 }),
             )
         })?
@@ -369,6 +380,13 @@ async fn shell(
                 }),
             )
         })?;
+    tracing::info!(
+        command = %payload.command,
+        exit_code = ?output.status.code(),
+        stdout_bytes = output.stdout.len(),
+        stderr_bytes = output.stderr.len(),
+        "shell command completed"
+    );
 
     Ok(Json(ShellResponse {
         accepted: true,

@@ -1,4 +1,7 @@
-use std::{env, net::SocketAddr, num::NonZeroU64, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap, env, net::SocketAddr, num::NonZeroU64, path::PathBuf, process::Stdio,
+    time::Duration,
+};
 
 use aegis_orchestrator::auth::{new_token, token_hash, verify_password};
 use axum::{
@@ -49,6 +52,8 @@ struct AppConfig {
     llm_model: String,
     llm_api_key: Option<String>,
     llm_command: Option<String>,
+    llm_temperature: f32,
+    llm_max_tokens: u32,
     shim_url: String,
     stage_provider: StageProvider,
     firecracker_bin: PathBuf,
@@ -58,6 +63,7 @@ struct AppConfig {
     netd_socket: PathBuf,
     max_stage_slots: i32,
     session_timeout_minutes: i64,
+    delete_session_disk_on_pause: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,7 +206,7 @@ struct AgentCommandRequest {
     timeout_seconds: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgentCommandResponse {
     accepted: bool,
     exit_code: Option<i32>,
@@ -213,7 +219,7 @@ struct AgentMessageRequest {
     message: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct AgentTurnResponse {
     answer: String,
     commands: Vec<AgentCommandExecution>,
@@ -225,7 +231,7 @@ struct AgentPlannedCommand {
     purpose: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct AgentCommandExecution {
     command: String,
     purpose: String,
@@ -261,6 +267,7 @@ struct OpenAiChatResponse {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiChoice {
+    finish_reason: Option<String>,
     message: OpenAiResponseMessage,
 }
 
@@ -331,6 +338,25 @@ struct SessionAgentResult {
     server_time: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct AgentProgressCommand {
+    command: String,
+    purpose: String,
+    status: &'static str,
+    skip_reason: Option<String>,
+    result: Option<AgentCommandResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionAgentProgress {
+    kind: &'static str,
+    request_id: String,
+    phase: &'static str,
+    message: String,
+    command: Option<AgentProgressCommand>,
+    server_time: DateTime<Utc>,
+}
+
 #[derive(Debug, Serialize)]
 struct SessionAgentError {
     kind: &'static str,
@@ -340,6 +366,7 @@ struct SessionAgentError {
 }
 
 enum SessionWsAgentUpdate {
+    Progress(SessionAgentProgress),
     Finished {
         request_id: String,
         result: Result<AgentTurnResponse, String>,
@@ -356,6 +383,8 @@ struct StageRuntimeRow {
 }
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
+
+const MAX_AGENT_PLAN_COMMANDS: usize = 3;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -386,6 +415,14 @@ async fn main() -> anyhow::Result<()> {
         llm_model: env::var("AEGIS_LLM_MODEL").unwrap_or_else(|_| "DeepHat-V1-7B".to_string()),
         llm_api_key: env::var("AEGIS_LLM_API_KEY").ok(),
         llm_command: env::var("AEGIS_LLM_COMMAND").ok(),
+        llm_temperature: env::var("AEGIS_LLM_TEMPERATURE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0),
+        llm_max_tokens: env::var("AEGIS_LLM_MAX_TOKENS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(768),
         shim_url: env::var("AEGIS_SHIM_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:19090".to_string()),
         stage_provider,
@@ -412,6 +449,10 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(60),
+        delete_session_disk_on_pause: env::var("AEGIS_DELETE_SESSION_DISK_ON_PAUSE")
+            .ok()
+            .map(|value| parse_bool_flag(&value))
+            .unwrap_or(true),
     };
 
     let http = Client::builder()
@@ -490,6 +531,13 @@ impl LlmProvider {
             _ => Self::Mock,
         }
     }
+}
+
+fn parse_bool_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "y" | "on"
+    )
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -1329,7 +1377,7 @@ async fn start_firecracker(
     let metrics = work_dir.join("metrics.json");
     let console = work_dir.join("console.log");
     let firecracker_stderr = work_dir.join("firecracker.stderr.log");
-    let rootfs_copy = work_dir.join("rootfs.ext4");
+    let rootfs_copy = session_rootfs_copy_path(config, session_id);
 
     let _ = fs::remove_file(&sock).await;
     let _ = fs::remove_file(&metrics).await;
@@ -1418,6 +1466,13 @@ async fn start_firecracker(
     tracing::info!(%session_id, "Firecracker VM configured and started");
 
     Ok(child)
+}
+
+fn session_rootfs_copy_path(config: &AppConfig, session_id: Uuid) -> PathBuf {
+    config
+        .stage_work_dir
+        .join(session_id.to_string())
+        .join("rootfs.ext4")
 }
 
 async fn configure_firecracker(
@@ -1650,6 +1705,9 @@ async fn dismiss_session(
             tracing::warn!(?error, %session_id, tap_name, "failed to tear down stage network");
         }
     }
+    if session_status == "paused" {
+        delete_session_disk_after_pause(state, session_id).await;
+    }
     sqlx::query("UPDATE sessions SET status = $1, updated_at = $2 WHERE id = $3")
         .bind(session_status)
         .bind(Utc::now())
@@ -1665,6 +1723,76 @@ async fn dismiss_session(
     push_event(&state.db, session_id, "session", event_message).await?;
 
     Ok(())
+}
+
+async fn delete_session_disk_after_pause(state: &AppState, session_id: Uuid) {
+    if !state.config.delete_session_disk_on_pause {
+        tracing::info!(
+            %session_id,
+            "leaving Firecracker session disk in place because AEGIS_DELETE_SESSION_DISK_ON_PAUSE is disabled"
+        );
+        return;
+    }
+    if state.config.stage_provider != StageProvider::Firecracker {
+        return;
+    }
+
+    let rootfs_copy = session_rootfs_copy_path(&state.config, session_id);
+    match fs::remove_file(&rootfs_copy).await {
+        Ok(()) => {
+            tracing::info!(
+                %session_id,
+                rootfs_copy = %rootfs_copy.display(),
+                "deleted paused session Firecracker disk"
+            );
+            if let Err(error) = push_event(
+                &state.db,
+                session_id,
+                "stage",
+                "Deleted paused session disk; resume will spawn a fresh VM",
+            )
+            .await
+            {
+                tracing::warn!(
+                    ?error,
+                    %session_id,
+                    "failed to record paused session disk deletion event"
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(
+                %session_id,
+                rootfs_copy = %rootfs_copy.display(),
+                "paused session Firecracker disk was already absent"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %session_id,
+                rootfs_copy = %rootfs_copy.display(),
+                %error,
+                "failed to delete paused session Firecracker disk"
+            );
+            if let Err(event_error) = push_event(
+                &state.db,
+                session_id,
+                "stage",
+                &format!(
+                    "Failed to delete paused session disk {}: {error}",
+                    rootfs_copy.display()
+                ),
+            )
+            .await
+            {
+                tracing::warn!(
+                    ?event_error,
+                    %session_id,
+                    "failed to record paused session disk deletion failure event"
+                );
+            }
+        }
+    }
 }
 
 async fn reconcile_stale_stage_sessions(state: &AppState) -> anyhow::Result<()> {
@@ -1716,6 +1844,7 @@ async fn reconcile_stale_stage_sessions(state: &AppState) -> anyhow::Result<()> 
                 );
             }
         }
+        delete_session_disk_after_pause(state, row.session_id).await;
 
         sqlx::query("UPDATE sessions SET status = 'paused', updated_at = $1 WHERE id = $2")
             .bind(Utc::now())
@@ -2001,7 +2130,7 @@ async fn run_agent_turn(
     let user = current_user(&state.db, &headers).await?;
     ensure_session_access(&state.db, &user, session_id).await?;
     Ok(Json(
-        execute_agent_turn(&state, session_id, payload.message).await?,
+        execute_agent_turn(&state, session_id, payload.message, None, None).await?,
     ))
 }
 
@@ -2009,6 +2138,8 @@ async fn execute_agent_turn(
     state: &AppState,
     session_id: Uuid,
     message: String,
+    request_id: Option<String>,
+    progress_tx: Option<mpsc::UnboundedSender<SessionWsAgentUpdate>>,
 ) -> Result<AgentTurnResponse, ApiError> {
     let message = message.trim().to_string();
     if message.is_empty() {
@@ -2036,6 +2167,13 @@ async fn execute_agent_turn(
     .await?;
     touch_session(&state.db, session_id).await?;
 
+    emit_agent_progress(
+        &progress_tx,
+        request_id.as_deref(),
+        "planning",
+        "Planning commands with the local model",
+        None,
+    );
     let plan = plan_agent_turn(state, &session, &events, &message).await?;
     push_event(
         &state.db,
@@ -2044,9 +2182,16 @@ async fn execute_agent_turn(
         &format!("LLM planned {} command(s)", plan.commands.len()),
     )
     .await?;
+    emit_agent_progress(
+        &progress_tx,
+        request_id.as_deref(),
+        "planned",
+        &format!("LLM planned {} command(s)", plan.commands.len()),
+        None,
+    );
 
     let mut executions = Vec::new();
-    for planned in plan.commands.iter().take(6) {
+    for planned in plan.commands.iter().take(MAX_AGENT_PLAN_COMMANDS) {
         if let Some(reason) = agent_command_rejection_reason(&planned.command) {
             push_event(
                 &state.db,
@@ -2055,6 +2200,19 @@ async fn execute_agent_turn(
                 &format!("Skipped command: {} ({reason})", planned.command),
             )
             .await?;
+            emit_agent_progress(
+                &progress_tx,
+                request_id.as_deref(),
+                "command_skipped",
+                &format!("Skipped command: {reason}"),
+                Some(AgentProgressCommand {
+                    command: planned.command.clone(),
+                    purpose: planned.purpose.clone(),
+                    status: "skipped",
+                    skip_reason: Some(reason.to_string()),
+                    result: None,
+                }),
+            );
             executions.push(AgentCommandExecution {
                 command: planned.command.clone(),
                 purpose: planned.purpose.clone(),
@@ -2065,18 +2223,61 @@ async fn execute_agent_turn(
             continue;
         }
 
+        let command_budget_seconds = agent_command_timeout_seconds(&planned.command);
         let request = AgentCommandRequest {
-            command: planned.command.clone(),
-            timeout_seconds: Some(45),
+            command: bounded_agent_shell_command(&planned.command, command_budget_seconds),
+            timeout_seconds: Some(command_budget_seconds + 5),
         };
-        let result = run_stage_command(&state, &shim_url, &request).await?;
-        push_event(
-            &state.db,
-            session_id,
-            "agent",
-            &format!("LLM command executed: {}", planned.command),
-        )
-        .await?;
+        emit_agent_progress(
+            &progress_tx,
+            request_id.as_deref(),
+            "command_running",
+            "Running command inside the Stage",
+            Some(AgentProgressCommand {
+                command: planned.command.clone(),
+                purpose: planned.purpose.clone(),
+                status: "running",
+                skip_reason: None,
+                result: None,
+            }),
+        );
+        let mut result = run_stage_command_for_agent(state, &shim_url, &request).await;
+        if result.exit_code == Some(124) && result.stderr.trim().is_empty() {
+            result.stderr = format!("command timed out after {command_budget_seconds}s");
+        }
+        let command_failed = !result.accepted || result.exit_code == Some(124);
+        let status = if command_failed {
+            "failed"
+        } else {
+            "completed"
+        };
+        let event_message = if command_failed {
+            format!("LLM command failed: {}", planned.command)
+        } else {
+            format!("LLM command executed: {}", planned.command)
+        };
+        push_event(&state.db, session_id, "agent", &event_message).await?;
+        emit_agent_progress(
+            &progress_tx,
+            request_id.as_deref(),
+            if command_failed {
+                "command_failed"
+            } else {
+                "command_completed"
+            },
+            if command_failed {
+                "Command failed or timed out"
+            } else {
+                "Command completed"
+            },
+            Some(AgentProgressCommand {
+                command: planned.command.clone(),
+                purpose: planned.purpose.clone(),
+                status,
+                skip_reason: None,
+                result: Some(result.clone()),
+            }),
+        );
         executions.push(AgentCommandExecution {
             command: planned.command.clone(),
             purpose: planned.purpose.clone(),
@@ -2090,6 +2291,27 @@ async fn execute_agent_turn(
         answer: plan.answer,
         commands: executions,
     })
+}
+
+fn emit_agent_progress(
+    progress_tx: &Option<mpsc::UnboundedSender<SessionWsAgentUpdate>>,
+    request_id: Option<&str>,
+    phase: &'static str,
+    message: &str,
+    command: Option<AgentProgressCommand>,
+) {
+    let (Some(progress_tx), Some(request_id)) = (progress_tx, request_id) else {
+        return;
+    };
+
+    let _ = progress_tx.send(SessionWsAgentUpdate::Progress(SessionAgentProgress {
+        kind: "agent_progress",
+        request_id: request_id.to_string(),
+        phase,
+        message: message.to_string(),
+        command,
+        server_time: Utc::now(),
+    }));
 }
 
 async fn run_stage_command(
@@ -2128,6 +2350,55 @@ async fn run_stage_command(
         .json::<AgentCommandResponse>()
         .await
         .map_err(|error| bad_gateway(&format!("invalid stage Shim response: {error}")))
+}
+
+async fn run_stage_command_for_agent(
+    state: &AppState,
+    shim_url: &str,
+    payload: &AgentCommandRequest,
+) -> AgentCommandResponse {
+    match run_stage_command(state, shim_url, payload).await {
+        Ok(response) => response,
+        Err(error) => AgentCommandResponse {
+            accepted: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: api_error_message(&error).to_string(),
+        },
+    }
+}
+
+fn agent_command_timeout_seconds(command: &str) -> u64 {
+    let normalized = command.to_ascii_lowercase();
+    if normalized.contains("nmap")
+        || normalized.contains("rustscan")
+        || normalized.contains("masscan")
+    {
+        90
+    } else if normalized.contains("curl")
+        || normalized.contains("wget")
+        || normalized.contains("openssl s_client")
+    {
+        30
+    } else {
+        45
+    }
+}
+
+fn bounded_agent_shell_command(command: &str, timeout_seconds: u64) -> String {
+    let trimmed = command.trim();
+    if trimmed.starts_with("timeout ") || trimmed.starts_with("gtimeout ") {
+        return trimmed.to_string();
+    }
+
+    format!(
+        "timeout --kill-after=2s {timeout_seconds}s sh -lc {}",
+        shell_single_quote(trimmed)
+    )
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 async fn plan_agent_turn(
@@ -2179,8 +2450,8 @@ async fn openai_compatible_plan(
     );
     let request = OpenAiChatRequest {
         model: state.config.llm_model.clone(),
-        temperature: 0.1,
-        max_tokens: 384,
+        temperature: state.config.llm_temperature,
+        max_tokens: state.config.llm_max_tokens,
         messages: vec![
             OpenAiChatMessage {
                 role: "system",
@@ -2192,6 +2463,13 @@ async fn openai_compatible_plan(
             },
         ],
     };
+    tracing::info!(
+        session_id = %session.id,
+        model = %request.model,
+        temperature = request.temperature,
+        max_tokens = request.max_tokens,
+        "requesting LLM provider plan"
+    );
 
     let mut builder = state.http.post(url).json(&request);
     if let Some(api_key) = &state.config.llm_api_key {
@@ -2218,8 +2496,14 @@ async fn openai_compatible_plan(
         .first()
         .map(|choice| choice.message.content.trim())
         .ok_or_else(|| bad_gateway("LLM provider returned no choices"))?;
+    let finish_reason = response
+        .choices
+        .first()
+        .and_then(|choice| choice.finish_reason.as_deref())
+        .unwrap_or("unknown");
     tracing::info!(
         session_id = %session.id,
+        finish_reason,
         response_chars = content.chars().count(),
         response_preview = %truncate_chars(content, 500),
         "received LLM provider response"
@@ -2292,6 +2576,17 @@ fn parse_llm_plan(content: &str) -> Result<LlmPlan, ApiError> {
         return Ok(normalize_llm_plan(plan));
     }
 
+    for fenced in markdown_code_fence_bodies(trimmed) {
+        if let Ok(plan) = serde_json::from_str::<LlmPlan>(fenced) {
+            return Ok(normalize_llm_plan(plan));
+        }
+        for candidate in json_object_candidates(fenced) {
+            if let Ok(plan) = serde_json::from_str::<LlmPlan>(candidate) {
+                return Ok(normalize_llm_plan(plan));
+            }
+        }
+    }
+
     for candidate in json_object_candidates(trimmed) {
         if let Ok(plan) = serde_json::from_str::<LlmPlan>(candidate) {
             return Ok(normalize_llm_plan(plan));
@@ -2334,7 +2629,36 @@ fn normalize_llm_plan(mut plan: LlmPlan) -> LlmPlan {
             }
         })
         .collect();
+    if plan.commands.len() > MAX_AGENT_PLAN_COMMANDS {
+        tracing::warn!(
+            command_count = plan.commands.len(),
+            max_commands = MAX_AGENT_PLAN_COMMANDS,
+            "LLM planned too many commands; truncating plan"
+        );
+        plan.commands.truncate(MAX_AGENT_PLAN_COMMANDS);
+    }
     plan
+}
+
+fn markdown_code_fence_bodies(input: &str) -> Vec<&str> {
+    let mut bodies = Vec::new();
+    let mut remaining = input;
+
+    while let Some(start) = remaining.find("```") {
+        let after_open = &remaining[start + 3..];
+        let Some(first_newline) = after_open.find('\n') else {
+            break;
+        };
+        let body_and_rest = &after_open[first_newline + 1..];
+        let Some(end) = body_and_rest.find("```") else {
+            break;
+        };
+
+        bodies.push(body_and_rest[..end].trim());
+        remaining = &body_and_rest[end + 3..];
+    }
+
+    bodies
 }
 
 fn json_object_candidates(input: &str) -> Vec<&str> {
@@ -2390,7 +2714,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 }
 
 fn agent_system_prompt() -> String {
-    r#"You are Project Aegis, a cybersecurity assessment agent running inside an isolated Kali Stage.
+    r#"You are DeepHat, created by Kindo.ai. In Project Aegis you are a cybersecurity assessment agent running inside an isolated Kali Stage.
 
 Rules:
 - Only assess systems reachable through the customer-provided OpenVPN tunnel.
@@ -2398,8 +2722,16 @@ Rules:
 - Prefer read-only discovery and verification commands.
 - Do not run destructive commands, persistence, credential theft, denial-of-service, exploit deployment, or data exfiltration.
 - Use shell commands only when needed to inspect the workspace, tunnel, or in-scope customer network.
+- Every network command must be bounded. Use curl with --connect-timeout 5 --max-time 15, wget with --timeout=15 --tries=1, ping with -c 3 -W 2, and nmap with --host-timeout 60s --max-retries 1.
+- Avoid commands that can wait forever for a service response.
+- Return at most 3 commands.
+- Keep every command under 180 characters.
+- Do not repeat a shell option or flag in the same command.
+- For an initial target IP, use that literal IP. Do not invent hostnames or public targets.
+- Use simple discovery commands. Preferred forms are: ip route; ip addr show; ping -c 3 -W 2 TARGET; curl --connect-timeout 5 --max-time 15 -I http://TARGET; nmap -Pn -sV --host-timeout 60s --max-retries 1 -p 1-1000 TARGET.
 - Return ONLY compact JSON with this schema:
   {"answer":"short operator-facing summary","commands":[{"command":"shell command","purpose":"why this command is needed"}]}
+- Do not wrap the JSON in Markdown fences or explanatory prose.
 "#
         .to_string()
 }
@@ -2435,6 +2767,13 @@ fn agent_user_prompt(session: &Session, events: &[SessionEvent], message: &str) 
 }
 
 fn agent_command_rejection_reason(command: &str) -> Option<&'static str> {
+    if command.chars().count() > 240 {
+        return Some("model-planned command was too long");
+    }
+    if has_repeated_shell_option(command) {
+        return Some("model-planned command repeated a shell option");
+    }
+
     let normalized = command.to_ascii_lowercase();
     let blocked = [
         "rm -rf",
@@ -2459,6 +2798,30 @@ fn agent_command_rejection_reason(command: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn has_repeated_shell_option(command: &str) -> bool {
+    let mut seen = HashMap::<String, usize>::new();
+    for token in command.split_whitespace() {
+        let trimmed = token
+            .trim_matches(|character| matches!(character, '"' | '\'' | ',' | ';'))
+            .trim();
+        let option = trimmed
+            .split_once('=')
+            .map(|(option, _)| option)
+            .unwrap_or(trimmed);
+        if !option.starts_with('-') || option == "-" || option == "--" {
+            continue;
+        }
+
+        let count = seen.entry(option.to_string()).or_default();
+        *count += 1;
+        if (option.len() >= 4 && *count > 1) || *count > 2 {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn validate_target_ip(value: &str) -> Result<String, ApiError> {
@@ -2538,6 +2901,11 @@ async fn session_ws_loop(mut socket: WebSocket, state: AppState, session_id: Uui
             }
             Some(update) = agent_rx.recv() => {
                 match update {
+                    SessionWsAgentUpdate::Progress(payload) => {
+                        if !send_ws_payload(&mut socket, &payload, session_id, "agent_progress").await {
+                            break;
+                        }
+                    }
                     SessionWsAgentUpdate::Finished { request_id, result } => {
                         match result {
                             Ok(result) => {
@@ -2670,10 +3038,18 @@ async fn handle_session_ws_client_message(
 
             let state = state.clone();
             let agent_tx = agent_tx.clone();
+            let progress_tx = Some(agent_tx.clone());
+            let progress_request_id = Some(request_id.clone());
             tokio::spawn(async move {
-                let result = execute_agent_turn(&state, session_id, message)
-                    .await
-                    .map_err(|error| api_error_message(&error).to_string());
+                let result = execute_agent_turn(
+                    &state,
+                    session_id,
+                    message,
+                    progress_request_id,
+                    progress_tx,
+                )
+                .await
+                .map_err(|error| api_error_message(&error).to_string());
                 let _ = agent_tx.send(SessionWsAgentUpdate::Finished { request_id, result });
             });
             true
@@ -3159,11 +3535,70 @@ mod tests {
     }
 
     #[test]
+    fn parses_markdown_fenced_llm_json() {
+        let content = "```json\n{\"answer\":\"ok\",\"commands\":[]}\n```";
+        let plan = parse_llm_plan(content).expect("valid fenced JSON object");
+
+        assert_eq!(plan.answer, "ok");
+        assert!(plan.commands.is_empty());
+    }
+
+    #[test]
     fn falls_back_to_no_command_answer_for_non_json_llm_text() {
         let plan = parse_llm_plan("I can summarize this, but I did not emit JSON.")
             .expect("fallback plan should be returned");
 
         assert!(plan.answer.contains("I can summarize this"));
         assert!(plan.commands.is_empty());
+    }
+
+    #[test]
+    fn truncates_llm_plan_to_command_budget() {
+        let content = r#"{"answer":"ok","commands":[{"command":"id","purpose":"one"},{"command":"hostname","purpose":"two"},{"command":"date -Is","purpose":"three"},{"command":"whoami","purpose":"four"}]}"#;
+        let plan = parse_llm_plan(content).expect("valid JSON object");
+
+        assert_eq!(plan.commands.len(), MAX_AGENT_PLAN_COMMANDS);
+        assert_eq!(plan.commands[2].command, "date -Is");
+    }
+
+    #[test]
+    fn rejects_pathological_repeated_shell_options() {
+        let reason = agent_command_rejection_reason(
+            "nmap -Pn -sV -max-hostgroup 64 -max-hostgroup 64 10.8.0.5",
+        );
+
+        assert_eq!(
+            reason,
+            Some("model-planned command repeated a shell option")
+        );
+    }
+
+    #[test]
+    fn rejects_overlong_model_commands() {
+        let command = format!("echo {}", "x".repeat(260));
+
+        assert_eq!(
+            agent_command_rejection_reason(&command),
+            Some("model-planned command was too long")
+        );
+    }
+
+    #[test]
+    fn parses_boolean_config_flags() {
+        for value in ["1", "true", "TRUE", "yes", "y", "on", " On "] {
+            assert!(parse_bool_flag(value), "{value} should be true");
+        }
+
+        for value in ["0", "false", "no", "n", "off", "", "anything-else"] {
+            assert!(!parse_bool_flag(value), "{value} should be false");
+        }
+    }
+
+    #[test]
+    fn wraps_agent_command_with_stage_timeout() {
+        let command = bounded_agent_shell_command("curl -s 'http://10.0.0.5'", 30);
+
+        assert!(command.starts_with("timeout --kill-after=2s 30s sh -lc "));
+        assert!(command.contains("'\"'\"'http://10.0.0.5'\"'\"'"));
     }
 }

@@ -46,6 +46,14 @@ interface SessionRealtimeSnapshot {
 type SessionRealtimeMessage =
   | SessionRealtimeSnapshot
   | { kind: 'agent_started'; request_id: string; server_time: string }
+  | {
+      kind: 'agent_progress';
+      request_id: string;
+      phase: string;
+      message: string;
+      command: AgentProgressCommand | null;
+      server_time: string;
+    }
   | { kind: 'agent_result'; request_id: string; result: AgentTurnResult; server_time: string }
   | { kind: 'agent_error'; request_id: string; error: string; server_time: string }
   | { kind: 'error'; error: string; server_time?: string };
@@ -87,6 +95,10 @@ interface AgentTurnResult {
   }>;
 }
 
+type AgentProgressCommand = AgentTurnResult['commands'][number] & {
+  status: 'planned' | 'running' | 'completed' | 'skipped' | 'failed';
+};
+
 type ChatMessage =
   | { id: string; role: 'user'; content: string; createdAt: string }
   | { id: string; role: 'assistant'; content: string; createdAt: string; commands?: AgentTurnResult['commands'] }
@@ -121,6 +133,8 @@ const sessionSocket = ref<WebSocket | null>(null);
 const sessionSocketSessionId = ref<string | null>(null);
 const pendingInitialAssessmentSessionId = ref<string | null>(null);
 const pendingAgentRequestId = ref<string | null>(null);
+const thinkingStatus = ref('');
+const thinkingCommands = ref<AgentProgressCommand[]>([]);
 let sessionSocketReconnect: number | undefined;
 
 const selectedSession = computed(() => sessions.value.find((session) => session.id === selectedSessionId.value) ?? null);
@@ -225,7 +239,12 @@ async function handleSessionSocketMessage(event: MessageEvent) {
           if (!pendingAgentRequestId.value || pendingAgentRequestId.value === message.request_id) {
             runningAgent.value = true;
             pendingAgentRequestId.value = message.request_id;
+            thinkingStatus.value = 'Planning next steps';
           }
+          return;
+        case 'agent_progress':
+          handleAgentProgress(message.request_id, message.message, message.command);
+          await scrollChat();
           return;
         case 'agent_result':
           handleAgentResult(message.request_id, message.result);
@@ -237,6 +256,7 @@ async function handleSessionSocketMessage(event: MessageEvent) {
             error.value = message.error;
             runningAgent.value = false;
             pendingAgentRequestId.value = null;
+            thinkingStatus.value = '';
           }
           return;
         case 'error':
@@ -246,6 +266,24 @@ async function handleSessionSocketMessage(event: MessageEvent) {
     } catch {
       error.value = 'Received an invalid session update';
     }
+}
+
+function handleAgentProgress(requestId: string, status: string, command: AgentProgressCommand | null) {
+  if (pendingAgentRequestId.value && pendingAgentRequestId.value !== requestId) {
+    return;
+  }
+
+  runningAgent.value = true;
+  pendingAgentRequestId.value = requestId;
+  thinkingStatus.value = status;
+  if (!command) return;
+
+  const index = thinkingCommands.value.findIndex((item) => item.command === command.command);
+  if (index === -1) {
+    thinkingCommands.value.push(command);
+  } else {
+    thinkingCommands.value[index] = command;
+  }
 }
 
 function handleAgentResult(requestId: string, result: AgentTurnResult) {
@@ -262,6 +300,8 @@ function handleAgentResult(requestId: string, result: AgentTurnResult) {
   });
   runningAgent.value = false;
   pendingAgentRequestId.value = null;
+  thinkingStatus.value = '';
+  thinkingCommands.value = [];
 }
 
 async function ensureOpenSessionSocket(sessionId: string): Promise<WebSocket> {
@@ -408,6 +448,8 @@ function logout() {
   pendingAgentRequestId.value = null;
   provisioning.value = false;
   runningAgent.value = false;
+  thinkingStatus.value = '';
+  thinkingCommands.value = [];
   localStorage.removeItem('aegis_token');
   localStorage.removeItem('aegis_user');
 }
@@ -421,6 +463,8 @@ function newAssessment() {
   pendingAgentRequestId.value = null;
   provisioning.value = false;
   runningAgent.value = false;
+  thinkingStatus.value = '';
+  thinkingCommands.value = [];
   error.value = null;
 }
 
@@ -441,6 +485,8 @@ async function startAssessment() {
   messages.value = [];
   pendingAgentRequestId.value = null;
   runningAgent.value = false;
+  thinkingStatus.value = '';
+  thinkingCommands.value = [];
   try {
     const session = await request<Session>('/api/sessions', {
       method: 'POST',
@@ -523,6 +569,8 @@ async function sendAgentMessage(content: string, includeUserMessage: boolean) {
   error.value = null;
   runningAgent.value = true;
   pendingAgentRequestId.value = requestId;
+  thinkingStatus.value = 'Queueing agent turn';
+  thinkingCommands.value = [];
   if (includeUserMessage) {
     messages.value.push({ id: crypto.randomUUID(), role: 'user', content, createdAt: new Date().toISOString() });
   }
@@ -542,6 +590,27 @@ function addSystemMessage(content: string) {
   messages.value.push({ id: crypto.randomUUID(), role: 'system', content, createdAt: new Date().toISOString() });
 }
 
+function commandStatusLabel(status: AgentProgressCommand['status']) {
+  switch (status) {
+    case 'running':
+      return 'Running';
+    case 'completed':
+      return 'Done';
+    case 'failed':
+      return 'Failed';
+    case 'skipped':
+      return 'Skipped';
+    default:
+      return 'Planned';
+  }
+}
+
+function commandOutput(result: CommandResult | null | undefined) {
+  if (!result) return 'waiting for output';
+  const parts = [result.stdout, result.stderr].filter((value) => value?.trim());
+  return parts.length ? parts.join('\n') : 'no output';
+}
+
 async function scrollChat() {
   await nextTick();
   if (chatScroll.value) {
@@ -554,6 +623,8 @@ async function selectSession(sessionId: string) {
   messages.value = [];
   pendingAgentRequestId.value = null;
   runningAgent.value = false;
+  thinkingStatus.value = '';
+  thinkingCommands.value = [];
   connectSessionSocket(sessionId);
   await refreshEvents();
 }
@@ -703,17 +774,35 @@ onBeforeUnmount(() => {
                   <summary>{{ item.purpose }}</summary>
                   <code>{{ item.command }}</code>
                   <pre v-if="item.skipped">{{ item.skip_reason }}</pre>
-                  <pre v-else>{{ item.result?.stdout || item.result?.stderr || 'no output' }}</pre>
+                  <pre v-else>{{ commandOutput(item.result) }}</pre>
                 </details>
               </div>
             </div>
           </article>
 
           <article v-if="runningAgent" class="message assistant">
-            <div class="message-body typing">
-              <span />
-              <span />
-              <span />
+            <div class="message-body thinking-panel">
+              <div class="thinking-header">
+                <strong>Thinking</strong>
+                <div class="typing">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              </div>
+              <p v-if="thinkingStatus">{{ thinkingStatus }}</p>
+              <div v-if="thinkingCommands.length" class="command-stack">
+                <details
+                  v-for="item in thinkingCommands"
+                  :key="item.command"
+                  :open="item.status === 'running' || item.status === 'failed'"
+                >
+                  <summary>{{ commandStatusLabel(item.status) }} · {{ item.purpose }}</summary>
+                  <code>{{ item.command }}</code>
+                  <pre v-if="item.skipped">{{ item.skip_reason }}</pre>
+                  <pre v-else>{{ commandOutput(item.result) }}</pre>
+                </details>
+              </div>
             </div>
           </article>
         </div>
